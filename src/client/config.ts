@@ -116,3 +116,45 @@ export async function safeFetchJson<T = Record<string, unknown>>(
   return { ok: true, status: res.status, data: parsed, error: null };
 }
 
+export interface BackendHealthProbe {
+  ok: boolean;
+  checkedAt: number;
+  latencyMs: number;
+  status: number;
+  targetUrl: string;
+  wsUrl: string;
+  apiBaseUrl: string;
+  demoVerified: boolean;
+  connection: string | null;
+  authConnection: string | null;
+  error: string | null;
+}
+
+export async function probeBackendHealth(): Promise<BackendHealthProbe> {
+  const targetUrl = apiUrl('/api/health');
+  const wsUrl = getWsUrl();
+  const started = performance.now();
+  const res = await safeFetchJson<{
+    ok?: boolean;
+    demoVerified?: boolean;
+    connection?: string;
+    authConnection?: string;
+  }>('/api/health');
+  const latencyMs = Math.round(performance.now() - started);
+
+  return {
+    ok: res.ok && Boolean(res.data?.ok),
+    checkedAt: Date.now(),
+    latencyMs,
+    status: res.status,
+    targetUrl,
+    wsUrl,
+    apiBaseUrl: API_BASE_URL,
+    demoVerified: Boolean(res.data?.demoVerified),
+    connection: res.data?.connection ?? null,
+    authConnection: res.data?.authConnection ?? null,
+    error: res.error,
+  };
+}
+
+

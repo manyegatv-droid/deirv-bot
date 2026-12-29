@@ -67,11 +67,16 @@ export function createApiRouter(
     const snap = orchestrator.getSnapshot();
     res.json({
       ok: true,
+      service: 'apex-accumulator-scalper-ai',
       phase: snap.phase,
+      uptimeSec: Math.round(process.uptime()),
       running: snap.running,
       connection: snap.connection.status,
       authConnection: snap.account.authConnectionStatus,
+      demoVerificationStatus: snap.account.demoVerificationStatus,
       demoVerified: snap.account.demoVerificationStatus === 'verified_demo',
+      dataHealthy: snap.dataQuality.isHealthy,
+      executionUncertain: snap.risk.executionUncertain,
       tradingMode: 'demo',
     });
   });

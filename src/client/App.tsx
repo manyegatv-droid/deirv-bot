@@ -14,7 +14,12 @@ import { LearningPanel } from './components/LearningPanel';
 import { ReportsPanel } from './components/ReportsPanel';
 import { AccountPortal } from './components/AccountPortal';
 import { AdminConsole } from './components/AdminConsole';
-import { getWsUrl, safeFetchJson } from './config';
+import {
+  getWsUrl,
+  probeBackendHealth,
+  safeFetchJson,
+  type BackendHealthProbe,
+} from './config';
 
 type TopView = 'terminal' | 'website' | 'account' | 'admin';
 type TabKey = 'engine' | 'strategies' | 'learning' | 'reports' | 'risk' | 'backtest' | 'logs';
@@ -51,7 +56,20 @@ export default function App() {
   const [btGrowthRate, setBtGrowthRate] = useState<GrowthRate>(0.01);
   const [btLoading, setBtLoading] = useState(false);
   const [btResult, setBtResult] = useState<BacktestSummary | null>(null);
+  const [healthProbe, setHealthProbe] = useState<BackendHealthProbe | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [probeLoading, setProbeLoading] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+
+  const runHealthProbe = useCallback(async () => {
+    setProbeLoading(true);
+    try {
+      const result = await probeBackendHealth();
+      setHealthProbe(result);
+    } finally {
+      setProbeLoading(false);
+    }
+  }, []);
 
   const handleAuthChange = useCallback(
     (token: string | null, user: { role: 'customer' | 'admin' } | null) => {
@@ -94,13 +112,14 @@ export default function App() {
       if (res.ok && res.data) setSnapshot(res.data);
       else if (res.error) setActionMsg(res.error);
     });
+    runHealthProbe();
 
     return () => {
       closedByCleanup = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, []);
+  }, [runHealthProbe]);
 
   useEffect(() => {
     if (view !== 'terminal' || activeTab !== 'logs') return;
@@ -416,6 +435,16 @@ export default function App() {
                   )}
                 </button>
 
+                <button
+                  onClick={() => {
+                    setShowDiagnostics((v) => !v);
+                    runHealthProbe();
+                  }}
+                  className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#111827] hover:bg-slate-800 text-slate-300 border border-slate-700 whitespace-nowrap shrink-0"
+                >
+                  Diagnostics
+                </button>
+
                 {risk?.emergencyShutdown && (
                   <button
                     onClick={() => sendPost('/api/manual-restart')}
@@ -427,6 +456,51 @@ export default function App() {
                 )}
               </div>
             </section>
+
+            {(showDiagnostics || (healthProbe && !healthProbe.ok)) && (
+              <section className="bg-[#111827] border border-slate-800 rounded-md p-4 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-medium text-slate-100">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        healthProbe?.ok ? 'bg-emerald-500' : 'bg-rose-500'
+                      }`}
+                    />
+                    <span>
+                      Backend Connection Diagnostics ({healthProbe?.ok ? 'Healthy JSON' : 'Unreachable / Invalid Response'})
+                    </span>
+                  </div>
+                  <button
+                    onClick={runHealthProbe}
+                    disabled={probeLoading}
+                    className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 rounded border border-slate-700"
+                  >
+                    {probeLoading ? 'Checking...' : 'Test Backend'}
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2 font-mono-data text-[11px] text-slate-300">
+                  <div className="bg-[#0B0F17] border border-slate-800 rounded px-3 py-2">
+                    <div className="text-slate-500 font-sans">VITE_API_BASE_URL</div>
+                    <div className="truncate mt-0.5">{healthProbe?.apiBaseUrl || '(unset — same origin)'}</div>
+                  </div>
+                  <div className="bg-[#0B0F17] border border-slate-800 rounded px-3 py-2">
+                    <div className="text-slate-500 font-sans">Health Endpoint</div>
+                    <div className="truncate mt-0.5">
+                      {healthProbe?.targetUrl || '/api/health'} · HTTP {healthProbe?.status || '—'} · {healthProbe?.latencyMs ?? 0}ms
+                    </div>
+                  </div>
+                  <div className="bg-[#0B0F17] border border-slate-800 rounded px-3 py-2">
+                    <div className="text-slate-500 font-sans">WebSocket Target</div>
+                    <div className="truncate mt-0.5">{healthProbe?.wsUrl || getWsUrl()}</div>
+                  </div>
+                </div>
+                {healthProbe?.error && (
+                  <div className="text-amber-300 bg-amber-950/20 border border-amber-500/30 rounded px-3 py-2">
+                    {healthProbe.error}
+                  </div>
+                )}
+              </section>
+            )}
 
             {userRole !== 'admin' && (
               <div className="bg-slate-900/80 border border-slate-800 rounded-md px-4 py-2 text-xs text-slate-300 flex items-center justify-between gap-4">

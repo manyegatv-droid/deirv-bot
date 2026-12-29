@@ -11,10 +11,17 @@ services:
       TRADING_MODE: demo
       ALLOW_LIVE_TRADING: "false"
       DERIV_APP_ID: ${DERIV_APP_ID:-1089}
+      DERIV_WS_URL: ${DERIV_WS_URL:-wss://api.derivws.com/trading/v1/options/ws/public}
+      DERIV_REST_BASE_URL: ${DERIV_REST_BASE_URL:-https://api.derivws.com}
+      DERIV_AUTH_MODE: ${DERIV_AUTH_MODE:-auto}
       DERIV_API_TOKEN: ${DERIV_API_TOKEN:-}
       SESSION_SECRET: ${SESSION_SECRET}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-manyegatv@gmail.com}
+      ADMIN_SETUP_TOKEN: ${ADMIN_SETUP_TOKEN:-}
+      ADMIN_RECOVERY_CODE: ${ADMIN_RECOVERY_CODE:-}
       ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://deirv-bot.vercel.app}
       DATA_DIR: /data
     volumes:
       - apex_data:/data
