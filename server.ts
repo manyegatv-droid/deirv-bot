@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
@@ -6,6 +7,7 @@ import { createServer as createViteServer } from 'vite';
 import { ApexTradingOrchestrator } from './src/engine/trader';
 import { createApiRouter } from './src/server/routes';
 import { createCommercialRouter } from './src/server/commercialRoutes';
+import { getKeyDiagnostics } from './src/server/crypto';
 import { PlatformStore } from './src/server/platformStore';
 import { createRateLimiter } from './src/server/rateLimit';
 
@@ -40,7 +42,7 @@ async function bootstrap() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Live-Test-Key');
       res.setHeader('Access-Control-Max-Age', '600');
     }
     if (req.method === 'OPTIONS') {
@@ -63,12 +65,18 @@ async function bootstrap() {
       ok: true,
       service: 'apex-accumulator-scalper-ai',
       uptimeSec: Math.round(process.uptime()),
-      tradingMode: 'demo',
+      activeMode: snap.activeMode,
+      tradingMode: snap.activeMode,
+      liveAllowedByEnv: snap.liveAllowedByEnv,
       derivPublicConnection: snap.connection.status,
-      derivAuthConnection: snap.account.authConnectionStatus,
-      demoVerified: snap.account.demoVerificationStatus === 'verified_demo',
+      derivAuthConnection: snap.accounts.demo.authConnectionStatus,
+      demoVerified: snap.accounts.demo.verificationStatus === 'verified_demo',
+      liveAuthConnection: snap.accounts.live.authConnectionStatus,
+      liveVerified: snap.accounts.live.verificationStatus === 'verified_live',
+      liveAuthorized: snap.accounts.live.liveAuthorized,
       dataHealthy: snap.dataQuality.isHealthy,
-      executionUncertain: snap.risk.executionUncertain,
+      executionUncertain:
+        snap.accounts.demo.risk.executionUncertain || snap.accounts.live.risk.executionUncertain,
     });
   });
 
@@ -151,7 +159,30 @@ async function bootstrap() {
   }
 
   server.listen(PORT, HOST, () => {
+    let dataDirWritable = false;
+    try {
+      const probe = path.join(orchestrator.config.dataDir, '.write-probe');
+      fs.writeFileSync(probe, 'ok', 'utf8');
+      fs.unlinkSync(probe);
+      dataDirWritable = true;
+    } catch {
+      dataDirWritable = false;
+    }
+    const keys = getKeyDiagnostics();
     console.log(`APEX Accumulator Scalper AI server running at http://${HOST}:${PORT}`);
+    console.log(
+      JSON.stringify({
+        event: 'RAILWAY_ENV_CHECK',
+        port: PORT,
+        dataDirWritable,
+        corsOriginsCount: allowedOrigins.size,
+        sessionSecretConfigured: keys.sessionSecretConfigured,
+        encryptionKeyFormat: keys.encryptionKeyFormat,
+        demoTokenConfigured: Boolean(orchestrator.config.derivDemoApiToken),
+        liveTokenConfigured: Boolean(orchestrator.config.derivLiveApiToken),
+        allowLiveTrading: orchestrator.config.allowLiveTrading,
+      })
+    );
   });
 
   orchestrator.start().catch((err) => {

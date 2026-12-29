@@ -76,9 +76,11 @@ test('admin bootstrap binds to manyegatv@gmail.com, enforces setup token & stron
   const prevEmail = process.env.INITIAL_ADMIN_EMAIL;
   const prevSetup = process.env.ADMIN_SETUP_TOKEN;
   const prevRecovery = process.env.ADMIN_RECOVERY_CODE;
+  const prevReqAdmin = process.env.REQUIRE_ADMIN_AUTH;
   process.env.INITIAL_ADMIN_EMAIL = 'manyegatv@gmail.com';
   process.env.ADMIN_SETUP_TOKEN = 'SetupTokenTest!1234567890';
   process.env.ADMIN_RECOVERY_CODE = 'RecoveryCodeTest!1234567890';
+  process.env.REQUIRE_ADMIN_AUTH = 'true';
 
   const srv = await startTestServer(tmpDir);
   try {
@@ -220,6 +222,8 @@ test('admin bootstrap binds to manyegatv@gmail.com, enforces setup token & stron
     else process.env.ADMIN_SETUP_TOKEN = prevSetup;
     if (prevRecovery === undefined) delete process.env.ADMIN_RECOVERY_CODE;
     else process.env.ADMIN_RECOVERY_CODE = prevRecovery;
+    if (prevReqAdmin === undefined) delete process.env.REQUIRE_ADMIN_AUTH;
+    else process.env.REQUIRE_ADMIN_AUTH = prevReqAdmin;
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -368,7 +368,8 @@ export class EntryEngine {
       }
 
       // 11. Execute purchase & handle API uncertainty conservatively
-      this.emitStatus('buying', `Submitting demo ACCU buy for ${symbol} (${(chosenGr * 100).toFixed(0)}%)`, {
+      const execMode = this.riskEngine.getSnapshot().tradingMode;
+      this.emitStatus('buying', `Submitting ${execMode.toUpperCase()} ACCU buy for ${symbol} (${(chosenGr * 100).toFixed(0)}%)`, {
         proposalId: freshQuote.proposalId,
         growthRate: chosenGr,
         stake: finalRisk.plannedStake,
@@ -453,7 +454,7 @@ export class EntryEngine {
         contractId,
         proposalId: freshQuote.proposalId,
         clientOrderId,
-        mode: 'demo',
+        mode: execMode,
         symbol,
         growthRate: chosenGr,
         stake: buyRes.buy_price,

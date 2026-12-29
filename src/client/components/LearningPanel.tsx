@@ -3,14 +3,22 @@ import { RefreshCw } from 'lucide-react';
 import type { LearningReport } from '../../engine/learningEngine';
 import { safeFetchJson } from '../config';
 
-export function LearningPanel({ authToken }: { authToken?: string | null }) {
+export function LearningPanel({
+  authToken,
+  mode = 'demo',
+}: {
+  authToken?: string | null;
+  mode?: 'demo' | 'live';
+}) {
   const [report, setReport] = useState<LearningReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const load = () => {
     setLoading(true);
-    safeFetchJson<{ ok?: boolean; report?: LearningReport }>('/api/learning/report')
+    safeFetchJson<{ ok?: boolean; report?: LearningReport }>(
+      `/api/learning/report?mode=${mode}`
+    )
       .then((res) => {
         if (res.ok && res.data?.ok && res.data.report) setReport(res.data.report);
         else if (res.error) setStatusMsg(res.error);
@@ -20,17 +28,19 @@ export function LearningPanel({ authToken }: { authToken?: string | null }) {
 
   useEffect(() => {
     load();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
 
   const applyWeights = async () => {
     setStatusMsg(null);
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
     const res = await safeFetchJson<{ message?: string; error?: string }>(
       '/api/learning/apply-weights',
       {
         method: 'POST',
         headers,
+        body: JSON.stringify({ mode }),
       }
     );
     setStatusMsg(res.data?.message || res.error || 'Done');
@@ -42,7 +52,7 @@ export function LearningPanel({ authToken }: { authToken?: string | null }) {
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div>
           <h2 className="font-display text-base font-semibold text-slate-100">
-            Local Statistical Learning Engine
+            Local Statistical Learning Engine — {mode.toUpperCase()}
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
             {report?.engineType || 'Zero paid AI APIs — runs locally with explainable statistical rules'}

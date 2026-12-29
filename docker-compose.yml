@@ -9,12 +9,14 @@ services:
       NODE_ENV: production
       PORT: 3000
       TRADING_MODE: demo
-      ALLOW_LIVE_TRADING: "false"
       DERIV_APP_ID: ${DERIV_APP_ID:-1089}
       DERIV_WS_URL: ${DERIV_WS_URL:-wss://api.derivws.com/trading/v1/options/ws/public}
       DERIV_REST_BASE_URL: ${DERIV_REST_BASE_URL:-https://api.derivws.com}
       DERIV_AUTH_MODE: ${DERIV_AUTH_MODE:-auto}
+      DERIV_DEMO_API_TOKEN: ${DERIV_DEMO_API_TOKEN:-}
       DERIV_API_TOKEN: ${DERIV_API_TOKEN:-}
+      DERIV_LIVE_API_TOKEN: ${DERIV_LIVE_API_TOKEN:-}
+      ALLOW_LIVE_TRADING: ${ALLOW_LIVE_TRADING:-false}
       SESSION_SECRET: ${SESSION_SECRET}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
       INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-manyegatv@gmail.com}

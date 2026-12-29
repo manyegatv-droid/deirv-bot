@@ -8,7 +8,14 @@ import {
   ShieldAlert,
   TrendingUp,
 } from 'lucide-react';
-import type { BacktestSummary, EngineSnapshot, GrowthRate, LogEntry } from '../shared/types';
+import type {
+  BacktestSummary,
+  EngineSnapshot,
+  GrowthRate,
+  LogEntry,
+  ProposalPreviewResult,
+  TradingMode,
+} from '../shared/types';
 import { PublicWebsite } from './components/PublicWebsite';
 import { LearningPanel } from './components/LearningPanel';
 import { ReportsPanel } from './components/ReportsPanel';
@@ -59,6 +66,12 @@ export default function App() {
   const [healthProbe, setHealthProbe] = useState<BackendHealthProbe | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [probeLoading, setProbeLoading] = useState(false);
+  const [liveConfirmPhrase, setLiveConfirmPhrase] = useState('');
+  const [liveRiskAck, setLiveRiskAck] = useState(false);
+  const [proposalPreview, setProposalPreview] = useState<ProposalPreviewResult | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  // In-memory ONLY temporary testing key for protected LIVE endpoints (never persisted to localStorage)
+  const [liveTestKey, setLiveTestKey] = useState('');
   const wsRef = useRef<WebSocket | null>(null);
 
   const runHealthProbe = useCallback(async () => {
@@ -141,6 +154,7 @@ export default function App() {
     setActionMsg(null);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    if (liveTestKey.trim()) headers['X-Live-Test-Key'] = liveTestKey.trim();
     const res = await safeFetchJson<{ ok?: boolean; message?: string; error?: string }>(url, {
       method: 'POST',
       headers,
@@ -151,6 +165,31 @@ export default function App() {
         res.error ||
         (res.ok ? 'Action completed' : 'Action rejected')
     );
+    return res;
+  };
+
+  const runProposalPreview = async (mode: TradingMode) => {
+    setPreviewLoading(true);
+    setActionMsg(null);
+    setProposalPreview(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      if (liveTestKey.trim()) headers['X-Live-Test-Key'] = liveTestKey.trim();
+      const res = await safeFetchJson<ProposalPreviewResult>('/api/account/proposal-preview', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ mode }),
+      });
+      if (res.data) {
+        setProposalPreview(res.data);
+        if (!res.data.ok && res.data.error) setActionMsg(res.data.error);
+      } else if (res.error) {
+        setActionMsg(res.error);
+      }
+    } finally {
+      setPreviewLoading(false);
+    }
   };
 
   const runReplayBacktest = async () => {
@@ -251,8 +290,26 @@ export default function App() {
   }, [snapshot?.recentTicks, snapshot?.openContract]);
 
   const dataHealthy = snapshot?.dataQuality.isHealthy ?? false;
+  const activeMode: TradingMode = snapshot?.activeMode ?? snapshot?.tradingMode ?? 'demo';
+  const activeAccount = snapshot?.accounts?.[activeMode] ?? null;
   const ensemble = snapshot?.ensemble ?? null;
-  const risk = snapshot?.risk ?? null;
+  const risk = activeAccount?.risk ?? snapshot?.risk ?? null;
+  const activeOpenContract = activeAccount?.openContract ?? snapshot?.openContract ?? null;
+  const activeExecution = activeAccount?.execution ?? snapshot?.execution ?? null;
+  const activeStats = activeAccount?.stats ?? snapshot?.stats ?? null;
+  const activeEarlySale = activeAccount?.lastEarlySale ?? snapshot?.lastEarlySale ?? null;
+  const activeAutoEnabled = activeAccount?.automationEnabled ?? snapshot?.automationEnabled ?? false;
+  const activeVerification =
+    activeAccount?.verificationStatus ?? snapshot?.account.demoVerificationStatus ?? 'unverified';
+  const activeAuthStatus =
+    activeAccount?.authConnectionStatus ?? snapshot?.account.authConnectionStatus ?? 'disconnected';
+  const activeAuthorized = activeAccount?.authorized ?? snapshot?.account.authorized ?? false;
+  const activeLoginId = activeAccount?.loginId ?? snapshot?.account.loginId ?? null;
+  const activeBalance = activeAccount?.balance ?? snapshot?.account.balance ?? 0;
+  const activeCurrency = activeAccount?.currency ?? snapshot?.account.currency ?? 'USD';
+  const liveAllowedByEnv = snapshot?.liveAllowedByEnv ?? false;
+  const liveAccount = snapshot?.accounts?.live ?? null;
+  const modeLabel = activeMode === 'live' ? 'LIVE' : 'DEMO';
 
   return (
     <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col">
@@ -266,34 +323,32 @@ export default function App() {
         </button>
 
         <nav className="flex items-center gap-6 text-sm font-medium">
-          {(
-            [
-              ['terminal', 'Terminal'],
-              ['website', 'Overview'],
-              ['account', 'Account'],
-              ['admin', 'Admin'],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              onClick={() => setView(key)}
-              className={`whitespace-nowrap shrink-0 pb-1 border-b-2 transition-colors ${
-                view === key
-                  ? 'border-sky-400 text-slate-100'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+          <button
+            onClick={() => setView('terminal')}
+            className={`whitespace-nowrap shrink-0 pb-1 border-b-2 transition-colors ${
+              view === 'terminal'
+                ? 'border-sky-400 text-slate-100'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Trading Terminal
+          </button>
+          <span className="text-xs text-slate-400 whitespace-nowrap">
+            Testing Phase · DEMO Unlocked · Accounts &amp; Admin Deferred
+          </span>
         </nav>
 
         <button
-          onClick={() => sendPost('/api/emergency-stop', { reason: 'Emergency stop button pressed' })}
+          onClick={() =>
+            sendPost('/api/emergency-stop', {
+              mode: 'all',
+              reason: 'Global emergency stop button pressed (DEMO + LIVE)',
+            })
+          }
           className="px-4 py-2 text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white rounded-md transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-2"
         >
           <ShieldAlert className="w-3.5 h-3.5" />
-          Emergency Stop
+          Emergency Stop All
         </button>
       </header>
 
@@ -330,8 +385,38 @@ export default function App() {
         {view === 'terminal' && (
           <>
             {/* Live Telemetry & Controls Strip */}
-            <section className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/80 pb-4 text-xs text-slate-400">
+            <section
+              className={`flex flex-wrap items-center justify-between gap-4 border rounded-md px-4 py-3 text-xs text-slate-400 ${
+                activeMode === 'live'
+                  ? 'border-rose-500/40 bg-rose-950/15'
+                  : 'border-slate-800/80 bg-[#0B0F17]'
+              }`}
+            >
               <div className="flex flex-wrap items-center gap-3">
+                {/* Explicit DEMO / LIVE Account Selector */}
+                <div className="inline-flex items-center rounded-md border border-slate-700 bg-[#111827] p-0.5">
+                  <button
+                    onClick={() => sendPost('/api/mode', { mode: 'demo' })}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      activeMode === 'demo'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    DEMO
+                  </button>
+                  <button
+                    onClick={() => sendPost('/api/mode', { mode: 'live' })}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      activeMode === 'live'
+                        ? 'bg-rose-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    LIVE
+                  </button>
+                </div>
+
                 <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium">
                   <span
                     className={`w-2 h-2 rounded-full ${
@@ -342,43 +427,54 @@ export default function App() {
                           : 'bg-rose-500'
                     }`}
                   />
-                  Public Feed: {snapshot?.connection.status === 'connected' ? 'Live' : snapshot?.connection.status || 'Connecting'}
+                  Feed: {snapshot?.connection.status === 'connected' ? 'Live' : snapshot?.connection.status || 'Connecting'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium">
                   <span
                     className={`w-2 h-2 rounded-full ${
-                      snapshot?.account.authConnectionStatus === 'connected' && snapshot?.account.authorized
-                        ? 'bg-emerald-500'
-                        : snapshot?.account.authConnectionStatus === 'reconnecting'
+                      activeAuthStatus === 'connected' && activeAuthorized
+                        ? activeMode === 'live'
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-500'
+                        : activeAuthStatus === 'reconnecting'
                           ? 'bg-amber-500'
                           : 'bg-slate-500'
                     }`}
                   />
-                  Auth Socket: {snapshot?.account.authConnectionStatus || 'disconnected'}
+                  {modeLabel} Socket: {activeAuthStatus}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span
-                  className={`font-medium ${
-                    snapshot?.account.demoVerificationStatus === 'verified_demo'
+                  className={`font-semibold font-mono-data ${
+                    activeVerification === 'verified_demo'
                       ? 'text-emerald-400'
-                      : snapshot?.account.demoVerificationStatus === 'rejected_live' ||
-                          snapshot?.account.demoVerificationStatus === 'failed'
-                        ? 'text-rose-400'
-                        : 'text-amber-300'
+                      : activeVerification === 'verified_live'
+                        ? 'text-amber-300'
+                        : activeVerification === 'rejected_live' ||
+                            activeVerification === 'rejected_wrong_type' ||
+                            activeVerification === 'failed'
+                          ? 'text-rose-400'
+                          : 'text-amber-300'
                   }`}
                 >
-                  {snapshot?.account.demoVerificationStatus === 'verified_demo'
-                    ? `DEMO Verified (${snapshot.account.loginId})`
-                    : snapshot?.account.demoVerificationStatus === 'rejected_live'
-                      ? 'LIVE Rejected (Locked)'
-                      : snapshot?.account.demoVerificationStatus === 'no_token'
-                        ? 'DEMO Token Not Set'
-                        : snapshot?.account.demoVerificationStatus === 'verifying'
-                          ? 'Verifying DEMO...'
-                          : snapshot?.account.demoVerificationStatus === 'failed'
-                            ? 'DEMO Verify Failed'
-                            : 'DEMO Unverified'}
+                  {activeVerification === 'verified_demo'
+                    ? `DEMO: ${activeLoginId}`
+                    : activeVerification === 'verified_live'
+                      ? `LIVE: ${activeLoginId}${activeAccount?.liveAuthorized ? ' (AUTHORIZED)' : ' (LOCKED)'}`
+                      : activeVerification === 'rejected_live'
+                        ? 'REAL Account Blocked in DEMO'
+                        : activeVerification === 'rejected_wrong_type'
+                          ? 'DEMO Account Blocked in LIVE'
+                          : activeVerification === 'disabled_by_policy'
+                            ? 'LIVE Disabled by Policy'
+                            : activeVerification === 'no_token'
+                              ? `${modeLabel} Token Not Set`
+                              : activeVerification === 'verifying'
+                                ? `Verifying ${modeLabel}...`
+                                : activeVerification === 'failed'
+                                  ? `${modeLabel} Verify Failed`
+                                  : `${modeLabel} Unverified`}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className={dataHealthy ? 'text-emerald-400' : 'text-amber-400'}>
@@ -401,36 +497,51 @@ export default function App() {
                 </select>
 
                 <button
-                  onClick={() => sendPost('/api/demo/verify')}
+                  onClick={() => sendPost('/api/account/verify', { mode: activeMode })}
                   className="px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 whitespace-nowrap shrink-0"
                 >
-                  Verify Demo
+                  Verify {modeLabel}
                 </button>
 
                 <button
-                  onClick={() => sendPost('/api/demo/reconcile')}
+                  onClick={() => sendPost('/api/account/reconcile', { mode: activeMode })}
                   className="px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 whitespace-nowrap shrink-0"
                 >
                   Reconcile
                 </button>
 
                 <button
-                  onClick={() => sendPost('/api/automation', { enabled: !snapshot?.automationEnabled })}
+                  onClick={() => runProposalPreview(activeMode)}
+                  disabled={previewLoading}
+                  className="px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 border border-slate-700 whitespace-nowrap shrink-0"
+                >
+                  {previewLoading ? 'Checking...' : 'Preview Quote'}
+                </button>
+
+                <button
+                  onClick={() =>
+                    sendPost('/api/automation', {
+                      mode: activeMode,
+                      enabled: !activeAutoEnabled,
+                    })
+                  }
                   className={`px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    snapshot?.automationEnabled
+                    activeAutoEnabled
                       ? 'bg-amber-600/20 text-amber-300 border border-amber-500/40 hover:bg-amber-600/30'
-                      : 'bg-sky-600 hover:bg-sky-500 text-white'
+                      : activeMode === 'live'
+                        ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                        : 'bg-sky-600 hover:bg-sky-500 text-white'
                   }`}
                 >
-                  {snapshot?.automationEnabled ? (
+                  {activeAutoEnabled ? (
                     <>
                       <Pause className="w-3.5 h-3.5" />
-                      Auto ON
+                      {modeLabel} Auto ON
                     </>
                   ) : (
                     <>
                       <Play className="w-3.5 h-3.5" />
-                      Start Auto
+                      Start {modeLabel}
                     </>
                   )}
                 </button>
@@ -447,15 +558,139 @@ export default function App() {
 
                 {risk?.emergencyShutdown && (
                   <button
-                    onClick={() => sendPost('/api/manual-restart')}
+                    onClick={() => sendPost('/api/manual-restart', { mode: activeMode })}
                     className="px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    Restart
+                    Restart {modeLabel}
                   </button>
                 )}
               </div>
             </section>
+
+            {/* LIVE Authorization & Read-Only Proposal Verification Panel */}
+            {activeMode === 'live' && (
+              <section className="bg-rose-950/20 border border-rose-500/40 rounded-md p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="font-display text-sm font-semibold text-rose-200 flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-400" />
+                      LIVE Real-Money Safety Gate
+                    </div>
+                    <p className="text-slate-300 mt-0.5">
+                      Backend policy (ALLOW_LIVE_TRADING):{' '}
+                      <strong className={liveAllowedByEnv ? 'text-amber-300' : 'text-rose-400'}>
+                        {liveAllowedByEnv ? 'ENABLED' : 'DISABLED (locked server-side)'}
+                      </strong>{' '}
+                      · Real Account:{' '}
+                      <strong className="font-mono-data text-slate-100">
+                        {liveAccount?.loginId || 'Unverified'}
+                      </strong>{' '}
+                      · Authorization:{' '}
+                      <strong className={liveAccount?.liveAuthorized ? 'text-amber-300' : 'text-slate-400'}>
+                        {liveAccount?.liveAuthorized ? 'GRANTED' : 'LOCKED'}
+                      </strong>
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => sendPost('/api/account/verify', { mode: 'live' })}
+                      className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700"
+                    >
+                      Verify Real Account
+                    </button>
+                    <button
+                      onClick={() => runProposalPreview('live')}
+                      disabled={previewLoading}
+                      className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 border border-slate-700"
+                    >
+                      {previewLoading ? 'Checking...' : 'Preview Proposal (Read-Only)'}
+                    </button>
+                    <button
+                      onClick={() =>
+                        sendPost('/api/emergency-stop', {
+                          mode: 'live',
+                          reason: 'Targeted LIVE emergency stop pressed',
+                        })
+                      }
+                      className="px-3 py-1.5 rounded bg-rose-700 hover:bg-rose-600 text-white font-semibold"
+                    >
+                      Stop LIVE Only
+                    </button>
+                  </div>
+                </div>
+
+                {proposalPreview && proposalPreview.mode === 'live' && (
+                  <div className="bg-[#0B0F17] border border-slate-800 rounded px-3 py-2 font-mono-data text-[11px] text-slate-300">
+                    {proposalPreview.ok ? (
+                      <span>
+                        Read-only quote OK (no order placed) · Proposal: {proposalPreview.proposalId} · Spot:{' '}
+                        {formatNum(proposalPreview.spot)} · Barriers: {formatNum(proposalPreview.lowBarrier)} /{' '}
+                        {formatNum(proposalPreview.highBarrier)} · Ask: {formatNum(proposalPreview.askPrice)}{' '}
+                        {proposalPreview.currency}
+                      </span>
+                    ) : (
+                      <span className="text-amber-300">Preview blocked: {proposalPreview.error}</span>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-rose-500/20">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={liveTestKey}
+                    onChange={(e) => setLiveTestKey(e.target.value)}
+                    placeholder="Backend LIVE_TEST_KEY (in-memory only)"
+                    className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs font-mono-data text-slate-100 w-72 focus:outline-none focus:border-rose-400"
+                  />
+                  <span className="text-[11px] text-slate-400">
+                    Sent only as X-Live-Test-Key header. Never stored or exposed in the bundle.
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-rose-500/20">
+                  <label className="inline-flex items-center gap-2 text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={liveRiskAck}
+                      onChange={(e) => setLiveRiskAck(e.target.checked)}
+                      className="accent-rose-500"
+                    />
+                    I understand real money is at risk and limits are 0.25% stake / 1% daily / 3% weekly.
+                  </label>
+                  <input
+                    type="text"
+                    value={liveConfirmPhrase}
+                    onChange={(e) => setLiveConfirmPhrase(e.target.value)}
+                    placeholder="Type ENABLE LIVE TRADING"
+                    className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs font-mono-data text-slate-100 w-56 focus:outline-none focus:border-rose-400"
+                  />
+                  {!liveAccount?.liveAuthorized ? (
+                    <button
+                      onClick={async () => {
+                        const res = await sendPost('/api/live/authorize', {
+                          acknowledgedRisk: liveRiskAck,
+                          confirmationText: liveConfirmPhrase,
+                        });
+                        if (res.ok) setLiveConfirmPhrase('');
+                      }}
+                      disabled={!liveAllowedByEnv || !liveRiskAck || liveConfirmPhrase.trim() !== 'ENABLE LIVE TRADING'}
+                      className="px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white font-semibold"
+                    >
+                      Authorize LIVE
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => sendPost('/api/live/revoke')}
+                      className="px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                    >
+                      Revoke LIVE
+                    </button>
+                  )}
+                </div>
+              </section>
+            )}
 
             {(showDiagnostics || (healthProbe && !healthProbe.ok)) && (
               <section className="bg-[#111827] border border-slate-800 rounded-md p-4 space-y-2.5 text-xs">
@@ -502,17 +737,18 @@ export default function App() {
               </section>
             )}
 
-            {userRole !== 'admin' && (
-              <div className="bg-slate-900/80 border border-slate-800 rounded-md px-4 py-2 text-xs text-slate-300 flex items-center justify-between gap-4">
-                <span>
-                  Trading controls are protected. Sign in via the <strong className="text-slate-100">Admin</strong> tab to unlock Demo Verify, Reconcile, Auto Trading, and Emergency Stop.
-                </span>
-                <button
-                  onClick={() => setView('admin')}
-                  className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-100 rounded text-xs font-medium whitespace-nowrap"
-                >
-                  Open Admin
-                </button>
+            {activeMode === 'demo' && proposalPreview && proposalPreview.mode === 'demo' && (
+              <div className="bg-[#111827] border border-slate-800 rounded-md px-4 py-2.5 font-mono-data text-xs text-slate-300">
+                {proposalPreview.ok ? (
+                  <span>
+                    DEMO Read-only quote OK (no order placed) · Proposal: {proposalPreview.proposalId} · Spot:{' '}
+                    {formatNum(proposalPreview.spot)} · Barriers: {formatNum(proposalPreview.lowBarrier)} /{' '}
+                    {formatNum(proposalPreview.highBarrier)} · Ask: {formatNum(proposalPreview.askPrice)}{' '}
+                    {proposalPreview.currency}
+                  </span>
+                ) : (
+                  <span className="text-amber-300">DEMO Preview blocked: {proposalPreview.error}</span>
+                )}
               </div>
             )}
 
@@ -559,10 +795,10 @@ export default function App() {
                   Execution uncertainty halt: {risk.uncertaintyReason || 'API response was ambiguous'}. Trading paused until reconciliation completes.
                 </span>
                 <button
-                  onClick={() => sendPost('/api/demo/reconcile')}
+                  onClick={() => sendPost('/api/account/reconcile', { mode: activeMode })}
                   className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded text-xs font-medium whitespace-nowrap"
                 >
-                  Reconcile Now
+                  Reconcile {modeLabel}
                 </button>
               </div>
             )}
@@ -611,19 +847,21 @@ export default function App() {
                       {formatNum(risk?.dailyPnlPct, 2)}%
                     </div>
                     <div className="text-xs text-slate-500 mt-1 font-mono-data">
-                      Week: {formatNum(risk?.weeklyPnlPct, 2)}% · Max DD: {formatNum(snapshot?.stats.maxDrawdownPct, 2)}%
+                      Week: {formatNum(risk?.weeklyPnlPct, 2)}% · Max DD: {formatNum(activeStats?.maxDrawdownPct, 2)}%
                     </div>
                   </div>
 
                   <div className="bg-[#111827] border border-slate-800 rounded-md p-4">
-                    <div className="text-xs text-slate-400">Account Balance</div>
+                    <div className="text-xs text-slate-400">
+                      {modeLabel} Balance {activeLoginId ? `(${activeLoginId})` : ''}
+                    </div>
                     <div className="text-2xl font-mono-data font-semibold mt-1 text-slate-100">
-                      {snapshot?.account.authorized
-                        ? `${formatNum(snapshot.account.balance, 2)} ${snapshot.account.currency}`
+                      {activeAuthorized
+                        ? `${formatNum(activeBalance, 2)} ${activeCurrency}`
                         : 'Read-Only'}
                     </div>
                     <div className="text-xs text-slate-500 mt-1 font-mono-data">
-                      Win rate: {snapshot?.stats.winRatePct ?? 0}% ({snapshot?.stats.wins ?? 0}/{snapshot?.stats.totalTrades ?? 0})
+                      Win rate: {activeStats?.winRatePct ?? 0}% ({activeStats?.wins ?? 0}/{activeStats?.totalTrades ?? 0})
                     </div>
                   </div>
                 </section>
@@ -654,78 +892,78 @@ export default function App() {
                       <h2 className="font-display text-sm font-semibold text-slate-100 mb-3">
                         Active Accumulator Contract
                       </h2>
-                      {snapshot?.openContract ? (
+                      {activeOpenContract ? (
                         <div className="space-y-2.5 text-xs font-mono-data">
                           <div className="flex justify-between">
-                            <span className="text-slate-400">Contract ID</span>
-                            <span>#{snapshot.openContract.contractId}</span>
+                            <span className="text-slate-400">Contract ID ({modeLabel})</span>
+                            <span>#{activeOpenContract.contractId}</span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-slate-400">Stake / Growth</span>
                             <span>
-                              {formatNum(snapshot.openContract.buyPrice)} {snapshot.openContract.currency} · {(snapshot.openContract.growthRate * 100).toFixed(0)}%
+                              {formatNum(activeOpenContract.buyPrice)} {activeOpenContract.currency} · {(activeOpenContract.growthRate * 100).toFixed(0)}%
                             </span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-slate-400">Current Sale Value</span>
                             <span>
-                              {snapshot.openContract.bidPrice !== null
-                                ? `${formatNum(snapshot.openContract.bidPrice)} ${snapshot.openContract.currency}`
+                              {activeOpenContract.bidPrice !== null
+                                ? `${formatNum(activeOpenContract.bidPrice)} ${activeOpenContract.currency}`
                                 : '—'}
                             </span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-slate-400">Current PnL</span>
-                            <span className={snapshot.openContract.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                              {snapshot.openContract.profit >= 0 ? '+' : ''}
-                              {formatNum(snapshot.openContract.profit)} ({formatNum(snapshot.openContract.profitPct, 1)}%)
+                            <span className={activeOpenContract.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                              {activeOpenContract.profit >= 0 ? '+' : ''}
+                              {formatNum(activeOpenContract.profit)} ({formatNum(activeOpenContract.profitPct, 1)}%)
                             </span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-slate-400">Ticks / Sellable</span>
                             <span>
-                              {snapshot.openContract.tickPassed} · {snapshot.openContract.isValidToSell ? 'Yes' : 'No'}
+                              {activeOpenContract.tickPassed} · {activeOpenContract.isValidToSell ? 'Yes' : 'No'}
                             </span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-slate-400">High / Low Barrier</span>
-                            <span>{formatNum(snapshot.openContract.highBarrier)} / {formatNum(snapshot.openContract.lowBarrier)}</span>
+                            <span>{formatNum(activeOpenContract.highBarrier)} / {formatNum(activeOpenContract.lowBarrier)}</span>
                           </div>
-                          {snapshot.openContract.lastSellError && (
+                          {activeOpenContract.lastSellError && (
                             <div className="text-amber-300 font-sans border border-amber-500/30 bg-amber-950/20 rounded px-2.5 py-1.5">
-                              Last sell error: {snapshot.openContract.lastSellError}
+                              Last sell error: {activeOpenContract.lastSellError}
                             </div>
                           )}
-                          {snapshot.lastEarlySale && (
+                          {activeEarlySale && (
                             <div className="pt-2 border-t border-slate-800 text-slate-300 font-sans">
-                              Exit Engine: <strong className="text-sky-300">{snapshot.lastEarlySale.action}</strong>
-                              <div className="text-slate-400 mt-1">{snapshot.lastEarlySale.reasons[0]}</div>
+                              Exit Engine: <strong className="text-sky-300">{activeEarlySale.action}</strong>
+                              <div className="text-slate-400 mt-1">{activeEarlySale.reasons[0]}</div>
                             </div>
                           )}
                           <button
-                            onClick={() => sendPost('/api/sell-now')}
+                            onClick={() => sendPost('/api/sell-now', { mode: activeMode })}
                             className="w-full mt-2 px-3 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-md text-xs font-medium font-sans"
                           >
-                            Request Early Sell
+                            Request Early Sell ({modeLabel})
                           </button>
                         </div>
                       ) : (
                         <div className="text-xs text-slate-400 space-y-2.5">
-                          <p>No open Accumulator contract.</p>
+                          <p>No open {modeLabel} Accumulator contract.</p>
                           <div className="border border-slate-800 bg-slate-900/50 rounded-md p-3 space-y-1">
                             <div className="flex justify-between text-[11px]">
-                              <span className="text-slate-400">Execution Stage</span>
+                              <span className="text-slate-400">Execution Stage ({modeLabel})</span>
                               <span className="text-sky-300 font-mono-data uppercase">
-                                {snapshot?.execution.stage.replaceAll('_', ' ') || 'idle'}
+                                {activeExecution?.stage.replaceAll('_', ' ') || 'idle'}
                               </span>
                             </div>
                             <p className="text-slate-300 leading-relaxed">
-                              {snapshot?.execution.message || 'Awaiting market evaluation'}
+                              {activeExecution?.message || 'Awaiting market evaluation'}
                             </p>
-                            {snapshot?.execution.proposalId && (
+                            {activeExecution?.proposalId && (
                               <div className="text-[11px] text-slate-500 font-mono-data">
-                                Proposal: {snapshot.execution.proposalId} · Growth:{' '}
-                                {snapshot.execution.growthRate ? `${(snapshot.execution.growthRate * 100).toFixed(0)}%` : '—'}
+                                Proposal: {activeExecution.proposalId} · Growth:{' '}
+                                {activeExecution.growthRate ? `${(activeExecution.growthRate * 100).toFixed(0)}%` : '—'}
                               </div>
                             )}
                           </div>
@@ -825,8 +1063,8 @@ export default function App() {
               </section>
             )}
 
-            {activeTab === 'learning' && <LearningPanel authToken={authToken} />}
-            {activeTab === 'reports' && <ReportsPanel />}
+            {activeTab === 'learning' && <LearningPanel authToken={authToken} mode={activeMode} />}
+            {activeTab === 'reports' && <ReportsPanel mode={activeMode} />}
 
             {activeTab === 'risk' && (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

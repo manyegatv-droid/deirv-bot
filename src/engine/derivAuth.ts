@@ -1,3 +1,5 @@
+import type { TradingMode } from '../shared/types';
+
 export interface DerivOptionsAccount {
   accountId: string;
   accountType: string;
@@ -7,26 +9,36 @@ export interface DerivOptionsAccount {
 
 export interface DerivOtpSessionResult {
   ok: true;
+  mode: TradingMode;
   account: DerivOptionsAccount;
   wsUrl: string;
 }
 
 export interface DerivOtpSessionFailure {
   ok: false;
-  reason: 'rejected_live' | 'unauthorized' | 'no_accounts' | 'http_error' | 'invalid_response';
+  reason:
+    | 'rejected_live'
+    | 'rejected_wrong_type'
+    | 'unauthorized'
+    | 'no_accounts'
+    | 'http_error'
+    | 'invalid_response';
   status?: number;
   message: string;
 }
 
 /**
- * Authenticates via Deriv's current REST-to-OTP Options API flow:
+ * Authenticates via Deriv's current REST-to-OTP Options API flow for EITHER
+ * strictly 'demo' OR strictly 'live' ('real') accounts:
  * 1) GET {restBaseUrl}/trading/v1/options/accounts
- * 2) Selects strictly a DEMO account (account_type === 'demo')
+ * 2) Filters strictly by account_type ('demo' for demo mode, 'real' for live mode)
  * 3) POST {restBaseUrl}/trading/v1/options/accounts/{accountId}/otp
+ * 4) Confirms returned WebSocket URL matches target mode (/ws/demo vs /ws/real)
  *
  * Tokens and OTP URLs are NEVER logged or returned to browsers.
  */
-export async function createDerivDemoOtpSession(params: {
+export async function createDerivOtpSession(params: {
+  targetMode: TradingMode;
   restBaseUrl: string;
   appId: string;
   token: string;
@@ -34,6 +46,7 @@ export async function createDerivDemoOtpSession(params: {
 }): Promise<DerivOtpSessionResult | DerivOtpSessionFailure> {
   const fetchFn = params.fetchImpl ?? fetch;
   const baseUrl = params.restBaseUrl.replace(/\/+$/, '');
+  const expectedType = params.targetMode === 'live' ? 'real' : 'demo';
   const headers: Record<string, string> = {
     Authorization: `Bearer ${params.token.trim()}`,
     'Deriv-App-ID': params.appId.trim(),
@@ -60,7 +73,7 @@ export async function createDerivDemoOtpSession(params: {
       ok: false,
       reason: 'unauthorized',
       status: accountsRes.status,
-      message: `Deriv REST auth rejected (HTTP ${accountsRes.status}). Verify token type, Trade scope, and Deriv-App-ID.`,
+      message: `Deriv REST auth rejected (HTTP ${accountsRes.status}). Verify ${params.targetMode.toUpperCase()} token type, Trade scope, and Deriv-App-ID.`,
     };
   }
 
@@ -89,26 +102,35 @@ export async function createDerivDemoOtpSession(params: {
     return {
       ok: false,
       reason: 'no_accounts',
-      message: 'No Deriv Options accounts found for this token',
+      message: `No Deriv Options accounts found for this ${params.targetMode.toUpperCase()} token`,
     };
   }
 
-  // Hard security filter: ONLY demo accounts are eligible. Real accounts are never selected.
-  const demoAccount = parsedAccounts.find(
-    (a) => a.accountType.toLowerCase() === 'demo' && a.status.toLowerCase() !== 'disabled'
+  // Hard cross-mode security filter:
+  // - DEMO slot accepts ONLY account_type === 'demo'
+  // - LIVE slot accepts ONLY account_type === 'real'
+  const matched = parsedAccounts.find(
+    (a) => a.accountType.toLowerCase() === expectedType && a.status.toLowerCase() !== 'disabled'
   );
-  if (!demoAccount) {
+  if (!matched) {
+    if (params.targetMode === 'demo') {
+      return {
+        ok: false,
+        reason: 'rejected_live',
+        message: 'Only non-demo Deriv accounts were returned for the DEMO slot. Rejected by cross-mode safety lock.',
+      };
+    }
     return {
       ok: false,
-      reason: 'rejected_live',
-      message: 'Only non-demo Deriv accounts were returned. Real-money execution is permanently disabled.',
+      reason: 'rejected_wrong_type',
+      message: 'Only DEMO Deriv accounts were returned for the LIVE slot. Use a real-money account token.',
     };
   }
 
   let otpRes: Response;
   try {
     otpRes = await fetchFn(
-      `${baseUrl}/trading/v1/options/accounts/${encodeURIComponent(demoAccount.accountId)}/otp`,
+      `${baseUrl}/trading/v1/options/accounts/${encodeURIComponent(matched.accountId)}/otp`,
       {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -119,7 +141,7 @@ export async function createDerivDemoOtpSession(params: {
     return {
       ok: false,
       reason: 'http_error',
-      message: `Deriv OTP request failed: ${(err as Error).message}`,
+      message: `Deriv ${params.targetMode.toUpperCase()} OTP request failed: ${(err as Error).message}`,
     };
   }
 
@@ -128,7 +150,7 @@ export async function createDerivDemoOtpSession(params: {
       ok: false,
       reason: otpRes.status === 401 || otpRes.status === 403 ? 'unauthorized' : 'http_error',
       status: otpRes.status,
-      message: `Deriv demo OTP request returned HTTP ${otpRes.status}`,
+      message: `Deriv ${params.targetMode.toUpperCase()} OTP request returned HTTP ${otpRes.status}`,
     };
   }
 
@@ -143,25 +165,42 @@ export async function createDerivDemoOtpSession(params: {
     };
   }
 
-  const wsUrl = extractOtpWsUrl(rawOtp, baseUrl);
+  const wsUrl = extractOtpWsUrl(rawOtp, baseUrl, params.targetMode);
   if (!wsUrl) {
     return {
       ok: false,
       reason: 'invalid_response',
-      message: 'Deriv OTP response did not contain a valid demo WebSocket URL or OTP token',
+      message: `Deriv OTP response did not contain a valid ${params.targetMode.toUpperCase()} WebSocket URL or OTP token`,
     };
   }
 
-  // Safety check: confirm OTP WebSocket URL targets demo path, never /real
-  if (/\/ws\/real(\?|$)/i.test(wsUrl)) {
+  // Strict endpoint verification preventing cross-mode WS routing
+  if (params.targetMode === 'demo' && /\/ws\/real(\?|$)/i.test(wsUrl)) {
     return {
       ok: false,
       reason: 'rejected_live',
-      message: 'Deriv OTP returned a real-account WebSocket URL — blocked by demo-only safety lock.',
+      message: 'Deriv OTP returned a real-account WebSocket URL for DEMO slot — blocked by cross-mode safety lock.',
+    };
+  }
+  if (params.targetMode === 'live' && /\/ws\/demo(\?|$)/i.test(wsUrl)) {
+    return {
+      ok: false,
+      reason: 'rejected_wrong_type',
+      message: 'Deriv OTP returned a demo WebSocket URL for LIVE slot — blocked by cross-mode safety lock.',
     };
   }
 
-  return { ok: true, account: demoAccount, wsUrl };
+  return { ok: true, mode: params.targetMode, account: matched, wsUrl };
+}
+
+/** Backwards-compatible strict DEMO-only wrapper */
+export async function createDerivDemoOtpSession(params: {
+  restBaseUrl: string;
+  appId: string;
+  token: string;
+  fetchImpl?: typeof fetch;
+}): Promise<DerivOtpSessionResult | DerivOtpSessionFailure> {
+  return createDerivOtpSession({ ...params, targetMode: 'demo' });
 }
 
 function extractAccounts(raw: unknown): DerivOptionsAccount[] {
@@ -172,7 +211,11 @@ function extractAccounts(raw: unknown): DerivOptionsAccount[] {
     const obj = raw as Record<string, unknown>;
     if (Array.isArray(obj.accounts)) arr = obj.accounts;
     else if (Array.isArray(obj.data)) arr = obj.data;
-    else if (obj.data && typeof obj.data === 'object' && Array.isArray((obj.data as Record<string, unknown>).accounts)) {
+    else if (
+      obj.data &&
+      typeof obj.data === 'object' &&
+      Array.isArray((obj.data as Record<string, unknown>).accounts)
+    ) {
       arr = (obj.data as Record<string, unknown>).accounts as unknown[];
     }
   }
@@ -188,7 +231,7 @@ function extractAccounts(raw: unknown): DerivOptionsAccount[] {
     .filter((a) => a.accountId.length > 0);
 }
 
-function extractOtpWsUrl(raw: unknown, restBaseUrl: string): string | null {
+function extractOtpWsUrl(raw: unknown, restBaseUrl: string, targetMode: TradingMode): string | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : obj;
@@ -212,7 +255,8 @@ function extractOtpWsUrl(raw: unknown, restBaseUrl: string): string | null {
     try {
       const parsed = new URL(restBaseUrl);
       const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${wsProto}//${parsed.host}/trading/v1/options/ws/demo?otp=${encodeURIComponent(otp)}`;
+      const segment = targetMode === 'live' ? 'real' : 'demo';
+      return `${wsProto}//${parsed.host}/trading/v1/options/ws/${segment}?otp=${encodeURIComponent(otp)}`;
     } catch {
       return null;
     }

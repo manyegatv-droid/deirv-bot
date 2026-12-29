@@ -15,13 +15,19 @@ export type TradingMode = 'demo' | 'live';
 
 export type GrowthRate = 0.01 | 0.02 | 0.03 | 0.04 | 0.05;
 
-export type DemoVerificationStatus =
+export type AccountVerificationStatus =
   | 'unverified'
   | 'verifying'
   | 'verified_demo'
+  | 'verified_live'
   | 'rejected_live'
+  | 'rejected_wrong_type'
+  | 'disabled_by_policy'
   | 'no_token'
   | 'failed';
+
+/** Backwards-compatible alias */
+export type DemoVerificationStatus = AccountVerificationStatus;
 
 export type ExecutionStage =
   | 'idle'
@@ -320,11 +326,65 @@ export interface LogEntry {
   data?: Record<string, unknown>;
 }
 
+export interface AccountStats {
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  netPnl: number;
+  maxDrawdown: number;
+  maxDrawdownPct: number;
+}
+
+export interface ProposalPreviewResult {
+  ok: boolean;
+  mode: TradingMode;
+  symbol: string;
+  growthRate: GrowthRate;
+  stake: number;
+  currency: string;
+  proposalId: string | null;
+  askPrice: number | null;
+  spot: number | null;
+  highBarrier: number | null;
+  lowBarrier: number | null;
+  maximumTicks: number | null;
+  error?: string;
+}
+
+export interface AccountModeSnapshot {
+  mode: TradingMode;
+  hasToken: boolean;
+  connected: boolean;
+  authorized: boolean;
+  isVirtual: boolean;
+  loginId: string | null;
+  balance: number;
+  currency: string;
+  verificationStatus: AccountVerificationStatus;
+  verifiedAt: number | null;
+  verificationNote: string | null;
+  authConnectionStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+  authLastError: string | null;
+  authLastHeartbeatAt: number | null;
+  automationEnabled: boolean;
+  liveAuthorized: boolean;
+  liveConfirmedAt: number | null;
+  execution: ExecutionStatusSnapshot;
+  openContract: OpenContractState | null;
+  lastEarlySale: EarlySaleDecision | null;
+  risk: RiskSnapshot;
+  recentTrades: TradeRecord[];
+  stats: AccountStats;
+}
+
 export interface EngineSnapshot {
   timestamp: number;
   phase: 1;
   version: string;
   running: boolean;
+  activeMode: TradingMode;
+  liveAllowedByEnv: boolean;
   automationEnabled: boolean;
   tradingMode: TradingMode;
   liveAuthorized: boolean;
@@ -339,12 +399,16 @@ export interface EngineSnapshot {
     balance: number;
     currency: string;
     hasToken: boolean;
-    demoVerificationStatus: DemoVerificationStatus;
+    demoVerificationStatus: AccountVerificationStatus;
     demoVerifiedAt: number | null;
     demoVerificationNote: string | null;
     authConnectionStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
     authLastError: string | null;
     authLastHeartbeatAt: number | null;
+  };
+  accounts: {
+    demo: AccountModeSnapshot;
+    live: AccountModeSnapshot;
   };
   connection: {
     wsUrl: string;
@@ -364,15 +428,7 @@ export interface EngineSnapshot {
   lastEarlySale: EarlySaleDecision | null;
   risk: RiskSnapshot;
   recentTrades: TradeRecord[];
-  stats: {
-    totalTrades: number;
-    wins: number;
-    losses: number;
-    winRatePct: number;
-    netPnl: number;
-    maxDrawdown: number;
-    maxDrawdownPct: number;
-  };
+  stats: AccountStats;
 }
 
 export interface BacktestSummary {

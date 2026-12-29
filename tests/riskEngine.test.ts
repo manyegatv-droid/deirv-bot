@@ -133,7 +133,7 @@ test('blocks trading when min stake exceeds 0.25% budget, demo unverified, or ac
     accountIsVirtual: false,
   });
   assert.equal(liveCheck.allowed, false);
-  assert.ok(liveCheck.reasons.some((r) => r.includes('permanently locked to Deriv DEMO')));
+  assert.ok(liveCheck.reasons.some((r) => r.includes('Real-money account rejected in DEMO mode')));
 });
 
 test('blocks trading and manual restart during execution uncertainty halt', () => {

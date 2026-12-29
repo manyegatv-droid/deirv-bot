@@ -19,6 +19,7 @@ import {
 } from './crypto';
 import { SUBSCRIPTION_PLANS, type PlanTier, type PlatformStore } from './platformStore';
 import { createRateLimiter } from './rateLimit';
+import { hasValidAdminBearer, hasValidLiveTestKey, isAdminAuthRequired } from './routes';
 
 declare global {
   namespace Express {
@@ -531,24 +532,42 @@ export function createCommercialRouter(deps: {
     res.status(result.ok ? 200 : 500).json(result);
   });
 
-  // --- Phase 2: Local AI Learning & Reporting Endpoints ---
-  router.get('/learning/report', (_req, res) => {
+  // --- Phase 2: Local AI Learning & Reporting Endpoints (isolated by DEMO/LIVE account mode) ---
+  const resolveMode = (raw: unknown): 'demo' | 'live' =>
+    raw === 'live' ? 'live' : raw === 'demo' ? 'demo' : orchestrator.getActiveMode();
+
+  router.get('/learning/report', (req, res) => {
+    const mode = resolveMode(req.query.mode);
     const snap = orchestrator.getSnapshot();
     const report = learning.generateReport({
       symbol: snap.symbol,
       ticks: orchestrator.marketData.getTicks(snap.symbol),
-      trades: orchestrator.store.getTrades(500),
+      trades: orchestrator.getSlotStore(mode).getTrades(500),
       currentWeights: orchestrator.ensembleEngine.getWeights(),
     });
-    res.json({ ok: true, report });
+    res.json({ ok: true, mode, report });
   });
 
-  router.post('/learning/apply-weights', requireAdmin, (_req, res) => {
+  router.post('/learning/apply-weights', (req, res) => {
+    const mode = resolveMode(req.body?.mode ?? req.query.mode);
+    if (mode === 'live') {
+      if (!orchestrator.config.allowLiveTrading) {
+        res.status(403).json({ ok: false, error: 'LIVE trading is disabled by server policy (ALLOW_LIVE_TRADING=false).' });
+        return;
+      }
+      if (!hasValidAdminBearer(req, platformStore) && !hasValidLiveTestKey(req)) {
+        res.status(401).json({ ok: false, error: 'Valid X-Live-Test-Key header (or Admin session) required for LIVE actions.' });
+        return;
+      }
+    } else if (isAdminAuthRequired() && !hasValidAdminBearer(req, platformStore)) {
+      res.status(401).json({ ok: false, error: 'Operator sign-in required.' });
+      return;
+    }
     const snap = orchestrator.getSnapshot();
     const report = learning.generateReport({
       symbol: snap.symbol,
       ticks: orchestrator.marketData.getTicks(snap.symbol),
-      trades: orchestrator.store.getTrades(500),
+      trades: orchestrator.getSlotStore(mode).getTrades(500),
       currentWeights: orchestrator.ensembleEngine.getWeights(),
     });
     if (!report.weightRecommendation.eligible) {
@@ -558,29 +577,31 @@ export function createCommercialRouter(deps: {
     const updated = orchestrator.ensembleEngine.updateWeights(
       report.weightRecommendation.recommendedWeights
     );
-    orchestrator.logger.info('strategy', 'Applied conservative adaptive ensemble weights', { updated });
-    res.json({ ok: true, weights: updated, message: 'Adaptive weights applied within hard safety floors' });
+    orchestrator.logger.info('strategy', `Applied conservative adaptive ensemble weights (${mode.toUpperCase()})`, { updated });
+    res.json({ ok: true, mode, weights: updated, message: 'Adaptive weights applied within hard safety floors' });
   });
 
-  router.get('/reports/summary', (_req, res) => {
-    const trades = orchestrator.store.getTrades(1000);
+  router.get('/reports/summary', (req, res) => {
+    const mode = resolveMode(req.query.mode);
+    const trades = orchestrator.getSlotStore(mode).getTrades(1000);
     const bundle = buildReportsBundle(trades);
-    res.json({ ok: true, summary: bundle, trades: trades.slice(0, 100) });
+    res.json({ ok: true, mode, summary: bundle, trades: trades.slice(0, 100) });
   });
 
   router.get('/reports/export/:kind', (req, res) => {
     const kind = String(req.params.kind);
-    const trades = orchestrator.store.getTrades(1000);
+    const mode = resolveMode(req.query.mode);
+    const trades = orchestrator.getSlotStore(mode).getTrades(1000);
     if (kind === 'trades') {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="apex-trades.csv"');
+      res.setHeader('Content-Disposition', `attachment; filename="apex-${mode}-trades.csv"`);
       res.send(tradesToCsv(trades));
       return;
     }
     if (kind === 'daily') {
       const bundle = buildReportsBundle(trades);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="apex-daily-summary.csv"');
+      res.setHeader('Content-Disposition', `attachment; filename="apex-${mode}-daily-summary.csv"`);
       res.send(dailySummariesToCsv(bundle.daily));
       return;
     }

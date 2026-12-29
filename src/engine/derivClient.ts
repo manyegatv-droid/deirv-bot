@@ -588,19 +588,35 @@ export class DerivWsClient {
     growthRate: GrowthRate;
     takeProfit?: number;
   }): Promise<DerivProposalData> {
-    const payload: Record<string, unknown> = {
-      proposal: 1,
-      contract_type: 'ACCU',
-      symbol: params.symbol,
-      currency: params.currency,
-      basis: 'stake',
-      amount: Number(params.amount.toFixed(2)),
-      growth_rate: params.growthRate,
+    const isOptionsApi = this.wsUrl.includes('/trading/v1/options/');
+    const buildPayload = (useUnderlying: boolean): Record<string, unknown> => {
+      const p: Record<string, unknown> = {
+        proposal: 1,
+        contract_type: 'ACCU',
+        [useUnderlying ? 'underlying_symbol' : 'symbol']: params.symbol,
+        currency: params.currency,
+        basis: 'stake',
+        amount: Number(params.amount.toFixed(2)),
+        growth_rate: params.growthRate,
+      };
+      if (params.takeProfit && params.takeProfit > 0) {
+        p.limit_order = { take_profit: Number(params.takeProfit.toFixed(2)) };
+      }
+      return p;
     };
-    if (params.takeProfit && params.takeProfit > 0) {
-      payload.limit_order = { take_profit: Number(params.takeProfit.toFixed(2)) };
+
+    let res: DerivResponse;
+    try {
+      res = await this.send(buildPayload(isOptionsApi));
+    } catch (err) {
+      const msg = (err as Error).message || '';
+      if (msg.includes('InputValidationFailed') && (msg.includes('underlying_symbol') || msg.includes('symbol'))) {
+        res = await this.send(buildPayload(!isOptionsApi));
+      } else {
+        throw err;
+      }
     }
-    const res = await this.send(payload);
+
     const proposal = res.proposal as DerivProposalData | undefined;
     if (!proposal || typeof proposal.id !== 'string' || !Number.isFinite(Number(proposal.ask_price))) {
       throw new Error('Invalid ACCU proposal response from Deriv API');

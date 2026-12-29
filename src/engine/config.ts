@@ -36,7 +36,10 @@ export interface EngineEnvConfig {
   derivWsUrl: string;
   derivRestBaseUrl: string;
   derivAuthMode: DerivAuthMode;
+  /** Backwards-compatible alias for derivDemoApiToken */
   derivApiToken: string;
+  derivDemoApiToken: string;
+  derivLiveApiToken: string;
   tradingMode: TradingMode;
   allowLiveTrading: boolean;
   defaultSymbol: string;
@@ -62,9 +65,10 @@ function parseNumber(val: string | undefined, fallback: number, min: number, max
 }
 
 export function loadEngineConfig(): EngineEnvConfig {
-  // Demo-only safety lock: real-money trading is permanently disabled in this build
-  const tradingMode: TradingMode = 'demo';
-  const allowLiveTrading = false;
+  // LIVE trading requires explicit backend opt-in (ALLOW_LIVE_TRADING=true) AND admin confirmation at runtime.
+  const allowLiveTrading = (process.env.ALLOW_LIVE_TRADING || '').trim().toLowerCase() === 'true';
+  const requestedMode = (process.env.TRADING_MODE || 'demo').trim().toLowerCase();
+  const tradingMode: TradingMode = requestedMode === 'live' && allowLiveTrading ? 'live' : 'demo';
 
   const defaultSymbols = [
     'R_10',
@@ -110,12 +114,17 @@ export function loadEngineConfig(): EngineEnvConfig {
   const rawAppId = (process.env.DERIV_APP_ID || '1089').trim();
   const derivAppId = isValidDerivAppId(rawAppId) ? rawAppId : '1089';
 
+  const derivDemoApiToken = (process.env.DERIV_DEMO_API_TOKEN || process.env.DERIV_API_TOKEN || '').trim();
+  const derivLiveApiToken = (process.env.DERIV_LIVE_API_TOKEN || '').trim();
+
   return {
     derivAppId,
     derivWsUrl,
     derivRestBaseUrl,
     derivAuthMode,
-    derivApiToken: (process.env.DERIV_API_TOKEN || '').trim(),
+    derivApiToken: derivDemoApiToken,
+    derivDemoApiToken,
+    derivLiveApiToken,
     tradingMode,
     allowLiveTrading,
     defaultSymbol,

@@ -4,22 +4,22 @@ import type { ReportsBundle } from '../../engine/reports';
 import type { TradeRecord } from '../../shared/types';
 import { apiUrl, safeFetchJson } from '../config';
 
-export function ReportsPanel() {
+export function ReportsPanel({ mode = 'demo' }: { mode?: 'demo' | 'live' }) {
   const [bundle, setBundle] = useState<ReportsBundle | null>(null);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
 
   useEffect(() => {
     safeFetchJson<{ ok?: boolean; summary?: ReportsBundle; trades?: TradeRecord[] }>(
-      '/api/reports/summary'
+      `/api/reports/summary?mode=${mode}`
     ).then((res) => {
       if (res.ok && res.data?.ok && res.data.summary) setBundle(res.data.summary);
       if (res.ok && Array.isArray(res.data?.trades)) setTrades(res.data.trades);
     });
-  }, []);
+  }, [mode]);
 
   const exportLink = (kind: 'trades' | 'daily' | 'logs' | 'risk', label: string) => (
     <a
-      href={apiUrl(`/api/reports/export/${kind}`)}
+      href={apiUrl(`/api/reports/export/${kind}?mode=${mode}`)}
       download
       className="px-3 py-1.5 bg-[#111827] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-md text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
     >
@@ -33,10 +33,10 @@ export function ReportsPanel() {
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div>
           <h2 className="font-display text-base font-semibold text-slate-100">
-            Trade Journal & Performance Reports
+            Trade Journal & Performance Reports — {mode.toUpperCase()}
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Every trade records entry evidence, ensemble score, regime, and exit rationale.
+            Every {mode.toUpperCase()} trade records entry evidence, ensemble score, regime, and exit rationale.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

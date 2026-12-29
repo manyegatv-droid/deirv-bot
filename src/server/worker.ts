@@ -25,14 +25,20 @@ async function main() {
       res.end(
         JSON.stringify({
           ok: req.url === '/health/ready' ? ready : true,
-          service: 'apex-demo-worker',
-          tradingMode: 'demo',
+          service: 'apex-dual-worker',
+          activeMode: snap.activeMode,
+          liveAllowedByEnv: snap.liveAllowedByEnv,
           derivPublicConnection: snap.connection.status,
-          derivAuthConnection: snap.account.authConnectionStatus,
-          demoVerified: snap.account.demoVerificationStatus === 'verified_demo',
+          demoAuthConnection: snap.accounts.demo.authConnectionStatus,
+          demoVerified: snap.accounts.demo.verificationStatus === 'verified_demo',
+          demoOpenContractId: snap.accounts.demo.openContract?.contractId ?? null,
+          liveAuthConnection: snap.accounts.live.authConnectionStatus,
+          liveVerified: snap.accounts.live.verificationStatus === 'verified_live',
+          liveAuthorized: snap.accounts.live.liveAuthorized,
+          liveOpenContractId: snap.accounts.live.openContract?.contractId ?? null,
           dataHealthy: snap.dataQuality.isHealthy,
-          executionUncertain: snap.risk.executionUncertain,
-          openContractId: snap.openContract?.contractId ?? null,
+          executionUncertain:
+            snap.accounts.demo.risk.executionUncertain || snap.accounts.live.risk.executionUncertain,
           uptimeSec: Math.round(process.uptime()),
         })
       );

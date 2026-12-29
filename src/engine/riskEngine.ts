@@ -14,8 +14,10 @@ export interface EntryRiskCheckResult {
 }
 
 /**
- * Conservative, non-bypassable, DEMO-ONLY risk engine.
- * - Real-money trading is permanently disabled in this build.
+ * Conservative, non-bypassable, account-isolated risk engine (DEMO or LIVE).
+ * - Each account mode (demo / live) MUST use its own RiskEngine and EngineStore instance.
+ * - Cross-mode trading is blocked: DEMO rejects real accounts; LIVE rejects demo accounts.
+ * - LIVE requires explicit backend policy + verified real account + typed confirmation phrase.
  * - Zero martingale, grid recovery, loss chasing, or stake multiplication.
  * - Halts on API execution uncertainty until reconciliation completes.
  * - Never treats planned stake % as a guaranteed max loss if early selling fails.
@@ -25,8 +27,8 @@ export class RiskEngine {
   private readonly logger: EngineLogger;
   private readonly store: EngineStore | null;
 
-  private readonly tradingMode: TradingMode = 'demo';
-  private readonly liveAuthorized = false;
+  private readonly tradingMode: TradingMode;
+  private liveAuthorized: boolean;
   private demoVerified = false;
   private accountBalance: number;
   private currency: string;
@@ -57,6 +59,8 @@ export class RiskEngine {
     this.config = { ...options.config };
     this.logger = options.logger;
     this.store = options.store ?? null;
+    this.tradingMode = options.tradingMode === 'live' ? 'live' : 'demo';
+    this.liveAuthorized = this.tradingMode === 'live' && Boolean(options.liveAuthorized);
     this.accountBalance = options.initialBalance ?? 0;
     this.currency = options.currency ?? 'USD';
 
@@ -92,6 +96,17 @@ export class RiskEngine {
 
   isDemoVerified(): boolean {
     return this.demoVerified;
+  }
+
+  setLiveAuthorized(authorized: boolean): void {
+    this.liveAuthorized = this.tradingMode === 'live' && authorized;
+    if (!this.liveAuthorized && this.tradingMode === 'live') {
+      this.logger.warn('risk', 'LIVE real-money trading authorization revoked');
+    }
+  }
+
+  isLiveAuthorized(): boolean {
+    return this.liveAuthorized;
   }
 
   isExecutionUncertain(): boolean {
@@ -132,13 +147,30 @@ export class RiskEngine {
   }
 
   /**
-   * Real-money live trading is permanently disabled in this demo-hardened build.
+   * Authorizes LIVE real-money trading ONLY for a LIVE-mode RiskEngine instance
+   * after explicit confirmation phrase ("ENABLE LIVE TRADING").
    */
-  authorizeLiveTrading(_authorized: boolean, _confirmText?: string): { ok: boolean; message: string } {
-    return {
-      ok: false,
-      message: 'Live real-money trading is permanently disabled. APEX is locked to verified Deriv DEMO accounts only.',
-    };
+  authorizeLiveTrading(authorized: boolean, confirmText?: string): { ok: boolean; message: string } {
+    if (this.tradingMode !== 'live') {
+      return {
+        ok: false,
+        message: 'Cannot authorize live trading on a DEMO-mode risk engine instance.',
+      };
+    }
+    if (!authorized) {
+      this.liveAuthorized = false;
+      this.logger.info('risk', 'LIVE real-money trading authorization disabled by operator');
+      return { ok: true, message: 'LIVE trading authorization revoked' };
+    }
+    if ((confirmText || '').trim() !== 'ENABLE LIVE TRADING') {
+      return {
+        ok: false,
+        message: 'Exact confirmation phrase "ENABLE LIVE TRADING" is required.',
+      };
+    }
+    this.liveAuthorized = true;
+    this.logger.warn('risk', 'LIVE real-money trading explicitly authorized by operator');
+    return { ok: true, message: 'LIVE trading explicitly authorized (conservative risk limits enforced).' };
   }
 
   triggerEmergencyShutdown(reason: string): void {
@@ -249,13 +281,24 @@ export class RiskEngine {
       reasons.push('Deriv account is not authorized for trading');
     }
 
-    // Permanent DEMO-only hard lock
-    if (!params.accountIsVirtual) {
-      reasons.push('Real-money account rejected: APEX is permanently locked to Deriv DEMO accounts only');
-    }
-
-    if (!isDemoVerified) {
-      reasons.push('Explicit DEMO account verification required before opening trades');
+    // Strict cross-mode account-type enforcement
+    if (this.tradingMode === 'demo') {
+      if (!params.accountIsVirtual) {
+        reasons.push('Real-money account rejected in DEMO mode (cross-mode safety lock)');
+      }
+      if (!isDemoVerified) {
+        reasons.push('Explicit DEMO account verification required before opening trades');
+      }
+    } else {
+      if (params.accountIsVirtual) {
+        reasons.push('Virtual/DEMO account rejected in LIVE mode (cross-mode safety lock)');
+      }
+      if (!isDemoVerified) {
+        reasons.push('Explicit LIVE real account verification required before opening trades');
+      }
+      if (!this.liveAuthorized) {
+        reasons.push('Explicit LIVE real-money trading authorization required before opening trades');
+      }
     }
 
     if (!params.dataQuality.isHealthy) {
@@ -318,7 +361,14 @@ export class RiskEngine {
       activeBlocks.push(`Execution uncertainty: ${this.uncertaintyReason || 'Reconcile required'}`);
     }
     if (!this.demoVerified) {
-      activeBlocks.push('DEMO account verification pending');
+      activeBlocks.push(
+        this.tradingMode === 'live'
+          ? 'LIVE account verification pending'
+          : 'DEMO account verification pending'
+      );
+    }
+    if (this.tradingMode === 'live' && !this.liveAuthorized) {
+      activeBlocks.push('LIVE authorization confirmation required');
     }
     if (this.openContractsCount >= this.config.maxOpenContracts) {
       activeBlocks.push(`Open contract limit (${this.openContractsCount}/${this.config.maxOpenContracts})`);
