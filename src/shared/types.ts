@@ -1,0 +1,356 @@
+export type MarketRegime =
+  | 'trending_up'
+  | 'trending_down'
+  | 'ranging_calm'
+  | 'ranging_choppy'
+  | 'compressing'
+  | 'expanding'
+  | 'exhausting'
+  | 'volatile_spike'
+  | 'unknown';
+
+export type SignalDirection = 'FAVORABLE' | 'NEUTRAL' | 'AVOID' | 'BLOCK';
+
+export type TradingMode = 'demo' | 'live';
+
+export type GrowthRate = 0.01 | 0.02 | 0.03 | 0.04 | 0.05;
+
+export interface Tick {
+  symbol: string;
+  epoch: number; // Unix seconds
+  quote: number;
+  receivedAt: number; // Local ms timestamp
+  pipSize?: number;
+}
+
+export interface Candle {
+  openTime: number; // Unix seconds bucket start
+  closeTime: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  tickCount: number;
+}
+
+export interface DataQualityReport {
+  isHealthy: boolean;
+  isConnected: boolean;
+  isStale: boolean;
+  isDelayed: boolean;
+  isAbnormal: boolean;
+  tickCount: number;
+  tickRatePerMin: number;
+  lastTickAgeMs: number | null;
+  avgIntervalMs: number | null;
+  maxGapMs: number | null;
+  abnormalJumpCount: number;
+  reasons: string[];
+}
+
+export interface StrategyResult {
+  id: string;
+  name: string;
+  category:
+    | 'barrier_safety'
+    | 'volatility_suitability'
+    | 'momentum_tick_pressure'
+    | 'mtf_alignment'
+    | 'market_structure'
+    | 'breakout_pullback'
+    | 'reversal_exhaustion';
+  direction: SignalDirection;
+  confidence: number; // 0..100
+  evidence: string[];
+  rejectionReason: string | null;
+  applicableRegimes: MarketRegime[];
+  metrics: Record<string, number | string | boolean | null | undefined>;
+}
+
+export interface EnsembleWeights {
+  barrier_safety: number;
+  volatility_suitability: number;
+  momentum_tick_pressure: number;
+  mtf_alignment: number;
+  market_structure: number;
+  breakout_pullback: number;
+  reversal_exhaustion: number;
+}
+
+export interface EnsembleDecision {
+  timestamp: number;
+  symbol: string;
+  regime: MarketRegime;
+  score: number; // 0..100 agreement score (NOT a probability of profit)
+  minRequiredScore: number;
+  eligible: boolean;
+  blockedBy: string[];
+  componentScores: Record<keyof EnsembleWeights, number>;
+  weights: EnsembleWeights;
+  agreeingStrategies: string[];
+  avoidingStrategies: string[];
+  blockingStrategies: string[];
+  strategies: StrategyResult[];
+  disclaimer: string;
+}
+
+export interface AccumulatorQuote {
+  proposalId: string;
+  symbol: string;
+  growthRate: GrowthRate;
+  stake: number;
+  askPrice: number;
+  currency: string;
+  spot: number;
+  highBarrier: number;
+  lowBarrier: number;
+  barrierWidth: number;
+  barrierDistancePct: number;
+  tickSizeBarrierPct: number | null;
+  ticksStayedIn: number[] | null;
+  maximumStake: number | null;
+  maximumTicks: number | null;
+  minStake: number | null;
+  lastTickEpoch: number | null;
+  receivedAt: number;
+  rawValid: boolean;
+  validationErrors: string[];
+}
+
+export interface AccumulatorEvaluation {
+  symbol: string;
+  selectedQuote: AccumulatorQuote | null;
+  candidates: Array<{
+    quote: AccumulatorQuote;
+    barrierSafetyScore: number; // 0..100
+    survivalEstimate: number; // Statistical heuristic 0..1 (NOT guaranteed probability)
+    expectedTicksBeforeExcursion: number;
+    approachSpeedRatio: number;
+    rewardToRiskRatio: number;
+    rejected: boolean;
+    rejectionReasons: string[];
+  }>;
+  barrierApproachSpeed: number; // Price units per second
+  recentExcursionP90: number;
+  recentExcursionMax: number;
+  shortTermVolatility: number; // Std dev of tick returns
+  eligible: boolean;
+  rejectionReason: string | null;
+}
+
+export interface OpenContractState {
+  contractId: string;
+  proposalId: string;
+  clientOrderId: string;
+  symbol: string;
+  growthRate: GrowthRate;
+  currency: string;
+  buyPrice: number;
+  currentSpot: number;
+  highBarrier: number | null;
+  lowBarrier: number | null;
+  bidPrice: number | null;
+  profit: number;
+  profitPct: number;
+  tickCount: number;
+  tickPassed: number;
+  isValidToSell: boolean;
+  isSold: boolean;
+  status: 'open' | 'won' | 'lost' | 'sold' | 'unknown';
+  entryTime: number;
+  lastUpdateTime: number;
+  sellUnavailableSince: number | null;
+  emergencyMonitoring: boolean;
+  entryEnsembleScore: number;
+  entryRegime: MarketRegime;
+}
+
+export type EarlySaleAction =
+  | 'HOLD'
+  | 'SELL_FOR_PROFIT'
+  | 'SELL_TO_REDUCE_RISK'
+  | 'SELL_SIGNAL_INVALIDATED'
+  | 'CLOSE_AT_TIME_LIMIT'
+  | 'EMERGENCY_EXIT';
+
+export interface EarlySaleDecision {
+  contractId: string;
+  timestamp: number;
+  action: EarlySaleAction;
+  shouldSell: boolean;
+  canSellNow: boolean;
+  reasons: string[];
+  urgency: 'low' | 'medium' | 'high' | 'critical';
+  metrics: {
+    profit: number;
+    profitPct: number;
+    heldSeconds: number;
+    upperDistPct: number | null;
+    lowerDistPct: number | null;
+    minBarrierDistPct: number | null;
+    approachSpeedRatio: number;
+    remainingRewardVsRisk: number | null;
+  };
+}
+
+export interface RiskConfig {
+  maxOpenContracts: number;
+  stakeTargetPct: number; // 0.0025 = 0.25%
+  maxConsecutiveLosses: number;
+  dailyLossLimitPct: number; // 0.01 = 1%
+  weeklyLossLimitPct: number; // 0.03 = 3%
+  minEnsembleScore: number; // 80
+  maxHoldSeconds: number;
+  maxTickStaleMs: number;
+  takeProfitPct: number; // e.g., 0.12 (12% of stake)
+  minBarrierSafetyScore: number; // e.g., 70
+}
+
+export interface RiskSnapshot {
+  tradingAllowed: boolean;
+  emergencyShutdown: boolean;
+  shutdownReason: string | null;
+  tradingMode: TradingMode;
+  liveAuthorized: boolean;
+  openContractsCount: number;
+  accountBalance: number;
+  currency: string;
+  dailyStartingBalance: number;
+  weeklyStartingBalance: number;
+  dailyPnl: number;
+  dailyPnlPct: number;
+  weeklyPnl: number;
+  weeklyPnlPct: number;
+  consecutiveLosses: number;
+  plannedStake: number;
+  minSymbolStake: number | null;
+  maxStakeBudgetRiskNote: string;
+  activeBlocks: string[];
+  lastUpdated: number;
+}
+
+export interface TradeRecord {
+  id: string;
+  contractId: string;
+  proposalId: string;
+  clientOrderId: string;
+  mode: TradingMode;
+  symbol: string;
+  growthRate: GrowthRate;
+  stake: number;
+  currency: string;
+  entryTime: number;
+  exitTime: number | null;
+  entrySpot: number;
+  exitSpot: number | null;
+  entryHighBarrier: number | null;
+  entryLowBarrier: number | null;
+  profit: number | null;
+  profitPct: number | null;
+  outcome: 'open' | 'win' | 'loss' | 'breakeven' | 'unknown';
+  exitAction: EarlySaleAction | 'BARRIER_BREACH' | 'TAKE_PROFIT_LIMIT' | 'MANUAL' | 'RECONCILED' | null;
+  ticksPassed: number;
+  entryEnsemble: {
+    score: number;
+    regime: MarketRegime;
+    agreeingStrategies: string[];
+    avoidingStrategies: string[];
+    componentScores: Record<keyof EnsembleWeights, number>;
+  };
+  accumulatorSnapshot: {
+    barrierDistancePct: number;
+    barrierSafetyScore: number;
+    survivalEstimate: number;
+    approachSpeed: number;
+  };
+  exitReasons: string[];
+  notes: string[];
+}
+
+export type LogCategory = 'system' | 'api' | 'risk' | 'strategy' | 'trade' | 'error';
+
+export interface LogEntry {
+  id: string;
+  timestamp: number;
+  level: 'info' | 'warn' | 'error';
+  category: LogCategory;
+  message: string;
+  data?: Record<string, unknown>;
+}
+
+export interface EngineSnapshot {
+  timestamp: number;
+  phase: 1;
+  version: string;
+  running: boolean;
+  automationEnabled: boolean;
+  tradingMode: TradingMode;
+  liveAuthorized: boolean;
+  symbol: string;
+  enabledSymbols: string[];
+  account: {
+    connected: boolean;
+    authorized: boolean;
+    isVirtual: boolean;
+    loginId: string | null;
+    balance: number;
+    currency: string;
+    hasToken: boolean;
+  };
+  connection: {
+    wsUrl: string;
+    appId: string;
+    status: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+    reconnectAttempts: number;
+    lastError: string | null;
+  };
+  dataQuality: DataQualityReport;
+  latestTick: Tick | null;
+  recentTicks: Tick[];
+  ensemble: EnsembleDecision | null;
+  accumulator: AccumulatorEvaluation | null;
+  openContract: OpenContractState | null;
+  lastEarlySale: EarlySaleDecision | null;
+  risk: RiskSnapshot;
+  recentTrades: TradeRecord[];
+  stats: {
+    totalTrades: number;
+    wins: number;
+    losses: number;
+    winRatePct: number;
+    netPnl: number;
+    maxDrawdown: number;
+    maxDrawdownPct: number;
+  };
+}
+
+export interface BacktestSummary {
+  symbol: string;
+  growthRate: GrowthRate;
+  ticksProcessed: number;
+  evaluationsRun: number;
+  tradesSimulated: number;
+  wins: number;
+  losses: number;
+  barrierBreaches: number;
+  earlySells: number;
+  winRatePct: number;
+  startingBalance: number;
+  endingBalance: number;
+  netPnl: number;
+  netPnlPct: number;
+  maxDrawdownPct: number;
+  avgTicksHeld: number;
+  avgEntryScore: number;
+  disclaimer: string;
+  trades: Array<{
+    entryIndex: number;
+    exitIndex: number;
+    stake: number;
+    profit: number;
+    ticksHeld: number;
+    exitReason: string;
+    entryScore: number;
+    regime: MarketRegime;
+  }>;
+}

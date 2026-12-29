@@ -1,0 +1,23 @@
+services:
+  apex-accumulator:
+    build: .
+    container_name: apex-accumulator-scalper
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      TRADING_MODE: demo
+      ALLOW_LIVE_TRADING: "false"
+      DERIV_APP_ID: ${DERIV_APP_ID:-1089}
+      DERIV_API_TOKEN: ${DERIV_API_TOKEN:-}
+      SESSION_SECRET: ${SESSION_SECRET}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
+      DATA_DIR: /data
+    volumes:
+      - apex_data:/data
+
+volumes:
+  apex_data:
