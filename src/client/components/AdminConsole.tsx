@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Database, Shield } from 'lucide-react';
+import { Database, KeyRound, Shield } from 'lucide-react';
 import type {
   AuditLogEntry,
   LicenseRecord,
   SubscriptionRecord,
 } from '../../server/platformStore';
-import { apiUrl } from '../config';
+import { safeFetchJson } from '../config';
 
 interface Props {
   authToken: string | null;
@@ -21,37 +21,77 @@ interface AdminOverview {
   auditLogs: AuditLogEntry[];
 }
 
+interface KeyDiagnostics {
+  sessionSecretConfigured: boolean;
+  encryptionKeyConfigured: boolean;
+  encryptionKeyFormat: string;
+  ephemeralKeysActive: boolean;
+}
+
+interface AuthStatusResponse {
+  hasAdmin: boolean;
+  initialAdminEmail?: string;
+  setupTokenRequired?: boolean;
+  recoveryConfigured?: boolean;
+  ephemeralKeysActive: boolean;
+  keyDiagnostics?: KeyDiagnostics;
+}
+
 export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
   const [hasAdmin, setHasAdmin] = useState<boolean | null>(null);
+  const [initialAdminEmail, setInitialAdminEmail] = useState('manyegatv@gmail.com');
+  const [setupTokenRequired, setSetupTokenRequired] = useState(false);
+  const [recoveryConfigured, setRecoveryConfigured] = useState(false);
+  const [keyDiagnostics, setKeyDiagnostics] = useState<KeyDiagnostics | null>(null);
   const [ephemeralKeys, setEphemeralKeys] = useState(false);
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
-  // First-run admin claim form
-  const [email, setEmail] = useState('');
-  const [fullName, setFullName] = useState('');
+  // First-run Super Admin setup form
+  const [email, setEmail] = useState('manyegatv@gmail.com');
+  const [fullName, setFullName] = useState('Super Administrator');
   const [password, setPassword] = useState('');
+  const [setupToken, setSetupToken] = useState('');
 
-  const loadStatus = useCallback(() => {
-    fetch(apiUrl('/api/auth/status'))
-      .then((r) => r.json())
-      .then((d: { hasAdmin: boolean; ephemeralKeysActive: boolean }) => {
-        setHasAdmin(d.hasAdmin);
-        setEphemeralKeys(d.ephemeralKeysActive);
-      })
-      .catch(() => {});
+  // Admin Sign In / Recovery forms
+  const [showRecovery, setShowRecovery] = useState(false);
+  const [loginEmail, setLoginEmail] = useState('manyegatv@gmail.com');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState('');
+
+  // Authenticated password change form
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+
+  const loadStatus = useCallback(async () => {
+    setStatusError(null);
+    const res = await safeFetchJson<AuthStatusResponse>('/api/auth/status');
+    if (!res.ok || !res.data) {
+      setStatusError(res.error || 'Unable to reach backend authentication status endpoint.');
+      return;
+    }
+    setHasAdmin(Boolean(res.data.hasAdmin));
+    if (res.data.initialAdminEmail) {
+      setInitialAdminEmail(res.data.initialAdminEmail);
+      setEmail(res.data.initialAdminEmail);
+      setLoginEmail(res.data.initialAdminEmail);
+    }
+    setSetupTokenRequired(Boolean(res.data.setupTokenRequired));
+    setRecoveryConfigured(Boolean(res.data.recoveryConfigured));
+    setEphemeralKeys(Boolean(res.data.ephemeralKeysActive));
+    setKeyDiagnostics(res.data.keyDiagnostics ?? null);
   }, []);
 
-  const loadOverview = useCallback(() => {
+  const loadOverview = useCallback(async () => {
     if (!authToken || userRole !== 'admin') return;
-    fetch(apiUrl('/api/admin/overview'), {
+    const res = await safeFetchJson<AdminOverview>('/api/admin/overview', {
       headers: { Authorization: `Bearer ${authToken}` },
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d: AdminOverview | null) => {
-        if (d) setOverview(d);
-      })
-      .catch(() => {});
+    });
+    if (res.ok && res.data) {
+      setOverview(res.data);
+    }
   }, [authToken, userRole]);
 
   useEffect(() => {
@@ -62,25 +102,104 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
   const handleClaimAdmin = async (e: FormEvent) => {
     e.preventDefault();
     setMsg(null);
-    const res = await fetch(apiUrl('/api/auth/bootstrap-admin'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, fullName, password }),
-    });
-    const data = (await res.json()) as { ok?: boolean; token?: string; error?: string };
-    if (!res.ok || !data.token) {
-      setMsg(data.error || 'Could not claim admin account');
+    const res = await safeFetchJson<{ ok?: boolean; token?: string; error?: string }>(
+      '/api/auth/bootstrap-admin',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          fullName,
+          password,
+          ...(setupToken.trim() ? { setupToken: setupToken.trim() } : {}),
+        }),
+      }
+    );
+    if (!res.ok || !res.data?.token) {
+      setMsg(res.error || 'Could not initialize Super Administrator account');
       return;
     }
     setPassword('');
-    onAuthChange(data.token, 'admin');
+    setSetupToken('');
+    onAuthChange(res.data.token, 'admin');
     setHasAdmin(true);
-    setMsg('First-run admin account created and bootstrap route locked.');
+    setMsg('Super Administrator initialized and first-time setup route locked.');
+  };
+
+  const handleAdminLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    const res = await safeFetchJson<{
+      ok?: boolean;
+      token?: string;
+      user?: { role: 'customer' | 'admin' };
+      error?: string;
+    }>('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: loginEmail, password: loginPassword }),
+    });
+    setLoginPassword('');
+    if (!res.ok || !res.data?.token || !res.data.user) {
+      setMsg(res.error || 'Sign in failed');
+      return;
+    }
+    if (res.data.user.role !== 'admin') {
+      setMsg('Signed in account does not have Administrator privileges.');
+      return;
+    }
+    onAuthChange(res.data.token, 'admin');
+    setMsg('Signed in to Admin Console (in-memory session).');
+  };
+
+  const handleRecoverPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    const res = await safeFetchJson<{ ok?: boolean; message?: string; error?: string }>(
+      '/api/auth/admin-recover',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: loginEmail,
+          recoveryCode,
+          newPassword: recoveryNewPassword,
+        }),
+      }
+    );
+    setRecoveryCode('');
+    setRecoveryNewPassword('');
+    if (!res.ok) {
+      setMsg(res.error || 'Recovery failed');
+      return;
+    }
+    setShowRecovery(false);
+    setMsg(res.data?.message || 'Password recovered. Sign in with your new password.');
+  };
+
+  const handleChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!authToken) return;
+    setMsg(null);
+    const res = await safeFetchJson<{ ok?: boolean; message?: string; error?: string }>(
+      '/api/auth/change-password',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      }
+    );
+    setCurrentPassword('');
+    setNewPassword('');
+    setMsg(res.ok ? res.data?.message || 'Password changed.' : res.error || 'Password change failed.');
   };
 
   const handleAdminPost = async (url: string, body?: Record<string, unknown>) => {
     if (!authToken) return;
-    const res = await fetch(apiUrl(url), {
+    const res = await safeFetchJson<{ filename?: string; message?: string; error?: string }>(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -88,10 +207,35 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    const data = (await res.json()) as { filename?: string; message?: string; error?: string };
-    setMsg(data.filename ? `Backup saved: ${data.filename}` : data.message || data.error || 'Done');
+    if (!res.ok) {
+      setMsg(res.error || 'Admin action failed');
+    } else {
+      setMsg(
+        res.data?.filename
+          ? `Backup saved: ${res.data.filename}`
+          : res.data?.message || 'Action completed'
+      );
+    }
     loadOverview();
   };
+
+  if (statusError) {
+    return (
+      <div className="max-w-lg mx-auto bg-[#111827] border border-amber-500/40 rounded-md p-6 space-y-3 mt-8">
+        <div className="flex items-center gap-2 text-amber-300">
+          <Shield className="w-4 h-4" />
+          <h2 className="font-display text-base font-semibold">Backend Connection Required</h2>
+        </div>
+        <p className="text-xs text-slate-300 leading-relaxed">{statusError}</p>
+        <button
+          onClick={loadStatus}
+          className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-xs text-slate-100 rounded-md"
+        >
+          Retry Connection
+        </button>
+      </div>
+    );
+  }
 
   if (hasAdmin === false) {
     return (
@@ -99,14 +243,18 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
         <div className="flex items-center gap-2">
           <Shield className="w-4 h-4 text-sky-400" />
           <h2 className="font-display text-lg font-semibold text-slate-100">
-            First-Run Admin Setup
+            First-Run Super Admin Setup
           </h2>
         </div>
         <p className="text-xs text-slate-400 leading-relaxed">
-          No administrator exists yet. Claim the initial admin account below. This one-time setup
-          endpoint locks automatically once claimed.
+          Restricted strictly to <span className="font-mono-data text-slate-200">{initialAdminEmail}</span>.
+          Passwords are hashed with scrypt and this one-time endpoint locks permanently once initialized.
         </p>
-        {msg && <div className="text-xs text-amber-300">{msg}</div>}
+        {msg && (
+          <div className="text-xs text-amber-300 border border-amber-500/30 bg-amber-950/20 px-3 py-2 rounded-md">
+            {msg}
+          </div>
+        )}
         <form onSubmit={handleClaimAdmin} className="space-y-3 text-xs">
           <input
             type="text"
@@ -119,7 +267,7 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
           <input
             type="email"
             required
-            placeholder="Admin email"
+            placeholder="Authorized admin email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             className="w-full bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
@@ -127,14 +275,27 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
           <input
             type="password"
             required
-            minLength={8}
-            placeholder="Strong password (min 8 chars)"
+            minLength={12}
+            placeholder="Strong password (12+ chars, A-z, 0-9, symbol)"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             className="w-full bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
           />
-          <button type="submit" className="w-full py-2.5 bg-sky-600 hover:bg-sky-500 text-white font-medium rounded-md">
-            Initialize Admin Account
+          {setupTokenRequired && (
+            <input
+              type="password"
+              required
+              placeholder="Backend ADMIN_SETUP_TOKEN"
+              value={setupToken}
+              onChange={(e) => setSetupToken(e.target.value)}
+              className="w-full bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
+            />
+          )}
+          <button
+            type="submit"
+            className="w-full py-2.5 bg-sky-600 hover:bg-sky-500 text-white font-medium rounded-md"
+          >
+            Initialize Super Admin
           </button>
         </form>
       </div>
@@ -143,11 +304,107 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
 
   if (userRole !== 'admin') {
     return (
-      <div className="max-w-lg mx-auto bg-[#111827] border border-slate-800 rounded-md p-6 text-center space-y-2 mt-8">
-        <h2 className="font-display text-base font-semibold text-slate-100">Admin Access Required</h2>
+      <div className="max-w-md mx-auto bg-[#111827] border border-slate-800 rounded-md p-6 space-y-4 mt-8">
+        <div className="flex items-center gap-2">
+          <Shield className="w-4 h-4 text-sky-400" />
+          <h2 className="font-display text-base font-semibold text-slate-100">
+            {showRecovery ? 'Admin Password Recovery' : 'Administrator Sign In'}
+          </h2>
+        </div>
         <p className="text-xs text-slate-400">
-          Sign in with an administrator account from the Account tab to manage licenses, subscriptions, and backups.
+          {showRecovery
+            ? recoveryConfigured
+              ? 'Enter the backend ADMIN_RECOVERY_CODE and a new strong password (12+ chars). All previous sessions will be revoked.'
+              : 'Recovery requires setting ADMIN_RECOVERY_CODE (16+ chars) in the backend environment.'
+            : 'Trading controls, demo verification, and admin operations require server-side administrator authentication.'}
         </p>
+        {msg && (
+          <div className="text-xs text-amber-300 border border-amber-500/30 bg-amber-950/20 px-3 py-2 rounded-md">
+            {msg}
+          </div>
+        )}
+
+        {!showRecovery ? (
+          <form onSubmit={handleAdminLogin} className="space-y-3 text-xs">
+            <input
+              type="email"
+              required
+              placeholder="Admin email"
+              value={loginEmail}
+              onChange={(e) => setLoginEmail(e.target.value)}
+              className="w-full bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
+            />
+            <input
+              type="password"
+              required
+              placeholder="Administrator password"
+              value={loginPassword}
+              onChange={(e) => setLoginPassword(e.target.value)}
+              className="w-full bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
+            />
+            <button
+              type="submit"
+              className="w-full py-2.5 bg-sky-600 hover:bg-sky-500 text-white font-medium rounded-md"
+            >
+              Sign In as Admin
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMsg(null);
+                setShowRecovery(true);
+              }}
+              className="w-full py-1.5 text-slate-400 hover:text-slate-200 text-xs"
+            >
+              Forgot admin password? Use recovery code
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleRecoverPassword} className="space-y-3 text-xs">
+            <input
+              type="email"
+              required
+              placeholder="Admin email"
+              value={loginEmail}
+              onChange={(e) => setLoginEmail(e.target.value)}
+              className="w-full bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
+            />
+            <input
+              type="password"
+              required
+              minLength={16}
+              placeholder="Backend ADMIN_RECOVERY_CODE"
+              value={recoveryCode}
+              onChange={(e) => setRecoveryCode(e.target.value)}
+              className="w-full bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
+            />
+            <input
+              type="password"
+              required
+              minLength={12}
+              placeholder="New strong password (12+ chars)"
+              value={recoveryNewPassword}
+              onChange={(e) => setRecoveryNewPassword(e.target.value)}
+              className="w-full bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
+            />
+            <button
+              type="submit"
+              className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 text-white font-medium rounded-md"
+            >
+              Reset Admin Password
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMsg(null);
+                setShowRecovery(false);
+              }}
+              className="w-full py-1.5 text-slate-400 hover:text-slate-200 text-xs"
+            >
+              Back to sign in
+            </button>
+          </form>
+        )}
       </div>
     );
   }
@@ -160,7 +417,7 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
           <p className="text-xs text-slate-400 mt-0.5">
             {ephemeralKeys
               ? 'Warning: Set SESSION_SECRET and ENCRYPTION_KEY in server env before production launch.'
-              : 'Persistent server encryption keys active.'}
+              : `Persistent server encryption keys active (${keyDiagnostics?.encryptionKeyFormat || 'configured'}).`}
           </p>
         </div>
         <button
@@ -172,9 +429,13 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
         </button>
       </div>
 
-      {msg && <div className="bg-[#111827] border border-slate-700 rounded-md px-4 py-2.5 text-xs text-slate-200">{msg}</div>}
+      {msg && (
+        <div className="bg-[#111827] border border-slate-700 rounded-md px-4 py-2.5 text-xs text-slate-200">
+          {msg}
+        </div>
+      )}
 
-      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <section className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="bg-[#111827] border border-slate-800 rounded-md p-4">
           <div className="text-xs text-slate-400">Customers</div>
           <div className="text-2xl font-mono-data font-semibold mt-1">{overview?.counts.customers ?? 0}</div>
@@ -187,6 +448,45 @@ export function AdminConsole({ authToken, userRole, onAuthChange }: Props) {
           <div className="text-xs text-slate-400">Pending Subscriptions</div>
           <div className="text-2xl font-mono-data font-semibold mt-1">{overview?.counts.pendingSubscriptions ?? 0}</div>
         </div>
+        <div className="bg-[#111827] border border-slate-800 rounded-md p-4">
+          <div className="text-xs text-slate-400">Key Security</div>
+          <div className="text-xs font-mono-data text-slate-200 mt-1.5 space-y-0.5">
+            <div>Session: {keyDiagnostics?.sessionSecretConfigured ? 'configured' : 'ephemeral'}</div>
+            <div>Vault: {keyDiagnostics?.encryptionKeyFormat ?? 'unknown'}</div>
+          </div>
+        </div>
+      </section>
+
+      <section className="bg-[#111827] border border-slate-800 rounded-md p-5 space-y-3">
+        <div className="flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-sky-400" />
+          <h3 className="font-display text-sm font-semibold text-slate-100">Change Admin Password</h3>
+        </div>
+        <form onSubmit={handleChangePassword} className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <input
+            type="password"
+            required
+            placeholder="Current password"
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+            className="bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
+          />
+          <input
+            type="password"
+            required
+            minLength={12}
+            placeholder="New strong password (12+ chars)"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            className="bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-slate-100"
+          />
+          <button
+            type="submit"
+            className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white font-medium rounded-md"
+          >
+            Update Password &amp; Revoke Others
+          </button>
+        </form>
       </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

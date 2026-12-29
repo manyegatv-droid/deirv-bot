@@ -9,8 +9,11 @@ import {
 } from '../engine/reports';
 import type { ApexTradingOrchestrator } from '../engine/trader';
 import {
+  getKeyDiagnostics,
   isUsingEphemeralKeys,
+  safeTimingEqual,
   signSessionToken,
+  verifyPassword,
   verifySessionToken,
   type SessionTokenClaims,
 } from './crypto';
@@ -25,10 +28,44 @@ declare global {
   }
 }
 
+const DEFAULT_INITIAL_ADMIN_EMAIL = 'manyegatv@gmail.com';
+
+function getInitialAdminEmail(): string {
+  const configured = (process.env.INITIAL_ADMIN_EMAIL || DEFAULT_INITIAL_ADMIN_EMAIL).trim().toLowerCase();
+  return configured || DEFAULT_INITIAL_ADMIN_EMAIL;
+}
+
+function validateStrongPassword(password: string): string | null {
+  if (password.length < 12) return 'Password must be at least 12 characters long';
+  if (!/[a-z]/.test(password)) return 'Password must include a lowercase letter';
+  if (!/[A-Z]/.test(password)) return 'Password must include an uppercase letter';
+  if (!/[0-9]/.test(password)) return 'Password must include a number';
+  if (!/[^A-Za-z0-9]/.test(password)) return 'Password must include a special character';
+  return null;
+}
+
 const registerSchema = z.object({
   email: z.string().email().max(160),
   fullName: z.string().min(2).max(120),
   password: z.string().min(8).max(128),
+});
+
+const bootstrapAdminSchema = z.object({
+  email: z.string().email().max(160),
+  fullName: z.string().min(2).max(120),
+  password: z.string().min(12).max(128),
+  setupToken: z.string().max(256).optional(),
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(128),
+  newPassword: z.string().min(12).max(128),
+});
+
+const adminRecoverSchema = z.object({
+  email: z.string().email().max(160),
+  recoveryCode: z.string().min(16).max(256),
+  newPassword: z.string().min(12).max(128),
 });
 
 const loginSchema = z.object({
@@ -40,7 +77,7 @@ const derivVaultSchema = z.object({
   token: z.string().min(8).max(120).regex(/^[A-Za-z0-9_-]+$/, 'Invalid Deriv API token format'),
   accountLabel: z.string().min(2).max(80),
   isVirtual: z.boolean(),
-  appId: z.string().min(1).max(12).regex(/^[0-9]+$/).optional(),
+  appId: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/).optional(),
 });
 
 const subscribeSchema = z.object({
@@ -108,26 +145,66 @@ export function createCommercialRouter(deps: {
   });
 
   router.get('/auth/status', (_req, res) => {
+    const setupToken = (process.env.ADMIN_SETUP_TOKEN || '').trim();
+    const recoveryCode = (process.env.ADMIN_RECOVERY_CODE || '').trim();
+    const initialEmail = getInitialAdminEmail();
+    const adminUser = platformStore.getAdminUser();
     res.json({
-      hasAdmin: platformStore.hasAdmin(),
+      ok: true,
+      hasAdmin: Boolean(adminUser),
+      initialAdminEmail: initialEmail,
+      setupTokenRequired: setupToken.length > 0,
+      recoveryConfigured: recoveryCode.length >= 16,
       adminPasscodeConfigured: Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.length >= 8),
       ephemeralKeysActive: isUsingEphemeralKeys(),
+      keyDiagnostics: getKeyDiagnostics(),
     });
   });
 
-  // --- First-run Admin Claim (locks automatically once an admin exists) ---
+  // --- First-run Super Admin Setup (locked to INITIAL_ADMIN_EMAIL, optional ADMIN_SETUP_TOKEN, never overwrites) ---
   router.post('/auth/bootstrap-admin', authLimiter, (req, res) => {
     if (platformStore.hasAdmin()) {
-      res.status(409).json({ ok: false, error: 'Admin account has already been initialized' });
+      res.status(409).json({ ok: false, error: 'Super Administrator account has already been initialized' });
       return;
     }
-    const parsed = registerSchema.safeParse(req.body);
+    const parsed = bootstrapAdminSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ ok: false, error: 'Valid email, name, and password (8+ chars) required' });
+      res.status(400).json({
+        ok: false,
+        error: 'Valid administrator email, name, and strong password (12+ chars) are required',
+      });
       return;
     }
+
+    const expectedEmail = getInitialAdminEmail();
+    if (parsed.data.email.trim().toLowerCase() !== expectedEmail) {
+      res.status(403).json({
+        ok: false,
+        error: `Initial Super Administrator setup is restricted to ${expectedEmail}`,
+      });
+      return;
+    }
+
+    const requiredSetupToken = (process.env.ADMIN_SETUP_TOKEN || '').trim();
+    if (requiredSetupToken.length > 0) {
+      const provided = (parsed.data.setupToken || '').trim();
+      if (!provided || !safeTimingEqual(provided, requiredSetupToken)) {
+        res.status(403).json({
+          ok: false,
+          error: 'Valid administrator setup token is required',
+        });
+        return;
+      }
+    }
+
+    const pwError = validateStrongPassword(parsed.data.password);
+    if (pwError) {
+      res.status(400).json({ ok: false, error: pwError });
+      return;
+    }
+
     const created = platformStore.createUser({
-      email: parsed.data.email,
+      email: expectedEmail,
       fullName: parsed.data.fullName,
       password: parsed.data.password,
       role: 'admin',
@@ -149,6 +226,81 @@ export function createCommercialRouter(deps: {
     });
     const { passwordHash: _, ...safeUser } = created.user;
     res.status(201).json({ ok: true, token, user: safeUser });
+  });
+
+  // --- Authenticated Password Change (revokes other sessions) ---
+  router.post('/auth/change-password', authLimiter, requireAuth, (req, res) => {
+    const parsed = changePasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Provide current password and new password (12+ chars).' });
+      return;
+    }
+    const user = platformStore.getUserById(req.auth!.uid);
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'Account not found' });
+      return;
+    }
+    if (!verifyPassword(parsed.data.currentPassword, user.passwordHash)) {
+      res.status(401).json({ ok: false, error: 'Current password is incorrect' });
+      return;
+    }
+    const pwError = validateStrongPassword(parsed.data.newPassword);
+    if (pwError) {
+      res.status(400).json({ ok: false, error: pwError });
+      return;
+    }
+    if (verifyPassword(parsed.data.newPassword, user.passwordHash)) {
+      res.status(400).json({ ok: false, error: 'New password must differ from current password' });
+      return;
+    }
+    platformStore.updatePassword(user.id, parsed.data.newPassword, {
+      keepSessionId: req.auth!.sid,
+      reason: 'password_change',
+    });
+    res.json({ ok: true, message: 'Password updated and other active sessions revoked.' });
+  });
+
+  // --- Protected Admin Password Recovery (requires ADMIN_RECOVERY_CODE >= 16 chars in backend env) ---
+  router.post('/auth/admin-recover', authLimiter, (req, res) => {
+    const configuredCode = (process.env.ADMIN_RECOVERY_CODE || '').trim();
+    if (configuredCode.length < 16) {
+      res.status(503).json({
+        ok: false,
+        error: 'Admin recovery is disabled until ADMIN_RECOVERY_CODE (16+ chars) is set on the backend.',
+      });
+      return;
+    }
+    const parsed = adminRecoverSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        error: 'Valid admin email, recovery code, and strong new password (12+ chars) are required.',
+      });
+      return;
+    }
+    const adminUser = platformStore.getAdminUser();
+    if (!adminUser) {
+      res.status(404).json({ ok: false, error: 'No administrator account exists yet. Use first-time setup.' });
+      return;
+    }
+    const emailMatches = parsed.data.email.trim().toLowerCase() === adminUser.email.toLowerCase();
+    const codeMatches = safeTimingEqual(parsed.data.recoveryCode.trim(), configuredCode);
+    if (!emailMatches || !codeMatches) {
+      res.status(403).json({ ok: false, error: 'Invalid administrator email or recovery code' });
+      return;
+    }
+    const pwError = validateStrongPassword(parsed.data.newPassword);
+    if (pwError) {
+      res.status(400).json({ ok: false, error: pwError });
+      return;
+    }
+    platformStore.updatePassword(adminUser.id, parsed.data.newPassword, {
+      reason: 'admin_recovery',
+    });
+    res.json({
+      ok: true,
+      message: 'Administrator password reset and all previous sessions revoked. Please sign in.',
+    });
   });
 
   // --- Registration & Login ---

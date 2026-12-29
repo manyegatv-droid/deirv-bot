@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import type { LearningReport } from '../../engine/learningEngine';
-import { apiUrl } from '../config';
+import { safeFetchJson } from '../config';
 
 export function LearningPanel({ authToken }: { authToken?: string | null }) {
   const [report, setReport] = useState<LearningReport | null>(null);
@@ -10,12 +10,11 @@ export function LearningPanel({ authToken }: { authToken?: string | null }) {
 
   const load = () => {
     setLoading(true);
-    fetch(apiUrl('/api/learning/report'))
-      .then((r) => r.json())
-      .then((data: { ok?: boolean; report?: LearningReport }) => {
-        if (data.ok && data.report) setReport(data.report);
+    safeFetchJson<{ ok?: boolean; report?: LearningReport }>('/api/learning/report')
+      .then((res) => {
+        if (res.ok && res.data?.ok && res.data.report) setReport(res.data.report);
+        else if (res.error) setStatusMsg(res.error);
       })
-      .catch(() => setStatusMsg('Failed to load learning report'))
       .finally(() => setLoading(false));
   };
 
@@ -27,12 +26,14 @@ export function LearningPanel({ authToken }: { authToken?: string | null }) {
     setStatusMsg(null);
     const headers: Record<string, string> = {};
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
-    const res = await fetch(apiUrl('/api/learning/apply-weights'), {
-      method: 'POST',
-      headers,
-    });
-    const data = (await res.json()) as { message?: string; error?: string };
-    setStatusMsg(data.message || data.error || 'Done');
+    const res = await safeFetchJson<{ message?: string; error?: string }>(
+      '/api/learning/apply-weights',
+      {
+        method: 'POST',
+        headers,
+      }
+    );
+    setStatusMsg(res.data?.message || res.error || 'Done');
     load();
   };
 

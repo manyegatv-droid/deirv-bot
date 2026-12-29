@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ShieldCheck, Cpu, LineChart, Lock } from 'lucide-react';
 import type { SubscriptionPlan } from '../../server/platformStore';
-import { apiUrl } from '../config';
+import { safeFetchJson } from '../config';
 
 interface Props {
   onOpenTerminal: () => void;
@@ -13,13 +13,12 @@ export function PublicWebsite({ onOpenTerminal, onOpenAccount }: Props) {
   const [complianceNote, setComplianceNote] = useState('');
 
   useEffect(() => {
-    fetch(apiUrl('/api/public/plans'))
-      .then((r) => r.json())
-      .then((data: { plans?: SubscriptionPlan[]; complianceNote?: string }) => {
-        if (Array.isArray(data.plans)) setPlans(data.plans);
-        if (data.complianceNote) setComplianceNote(data.complianceNote);
-      })
-      .catch(() => {});
+    safeFetchJson<{ plans?: SubscriptionPlan[]; complianceNote?: string }>('/api/public/plans').then(
+      (res) => {
+        if (res.ok && Array.isArray(res.data?.plans)) setPlans(res.data.plans);
+        if (res.ok && res.data?.complianceNote) setComplianceNote(res.data.complianceNote);
+      }
+    );
   }, []);
 
   return (

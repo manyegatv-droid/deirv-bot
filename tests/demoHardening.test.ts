@@ -16,6 +16,7 @@ test('demo hardening: public feed + auth demo verification + rejected live accou
   try {
     const engine = new ApexTradingOrchestrator({
       derivWsUrl: demoUrl,
+      derivAuthMode: 'legacy_ws',
       derivAppId: '1089',
       derivApiToken: 'secret_demo_token_XYZ987',
       dataDir: tmpDir,
@@ -78,6 +79,7 @@ test('demo hardening: public feed + auth demo verification + rejected live accou
 
     const restarted = new ApexTradingOrchestrator({
       derivWsUrl: demoUrl,
+      derivAuthMode: 'legacy_ws',
       derivAppId: '1089',
       derivApiToken: 'secret_demo_token_XYZ987',
       dataDir: tmpDir,
@@ -99,6 +101,7 @@ test('demo hardening: rejects real-money account token permanently and locks aut
   try {
     const engine = new ApexTradingOrchestrator({
       derivWsUrl: liveUrl,
+      derivAuthMode: 'legacy_ws',
       derivAppId: '1089',
       derivApiToken: 'live_token_should_be_rejected_123',
       dataDir: tmpDir,

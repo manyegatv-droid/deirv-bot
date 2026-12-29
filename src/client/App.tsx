@@ -14,7 +14,7 @@ import { LearningPanel } from './components/LearningPanel';
 import { ReportsPanel } from './components/ReportsPanel';
 import { AccountPortal } from './components/AccountPortal';
 import { AdminConsole } from './components/AdminConsole';
-import { apiUrl, getWsUrl } from './config';
+import { getWsUrl, safeFetchJson } from './config';
 
 type TopView = 'terminal' | 'website' | 'account' | 'admin';
 type TabKey = 'engine' | 'strategies' | 'learning' | 'reports' | 'risk' | 'backtest' | 'logs';
@@ -90,10 +90,10 @@ export default function App() {
 
     connect();
 
-    fetch(apiUrl('/api/state'))
-      .then((r) => r.json())
-      .then((data: EngineSnapshot) => setSnapshot(data))
-      .catch(() => {});
+    safeFetchJson<EngineSnapshot>('/api/state').then((res) => {
+      if (res.ok && res.data) setSnapshot(res.data);
+      else if (res.error) setActionMsg(res.error);
+    });
 
     return () => {
       closedByCleanup = true;
@@ -106,12 +106,9 @@ export default function App() {
     if (view !== 'terminal' || activeTab !== 'logs') return;
     let active = true;
     const loadLogs = () => {
-      fetch(apiUrl('/api/logs?limit=120'))
-        .then((r) => r.json())
-        .then((data: { logs?: LogEntry[] }) => {
-          if (active && Array.isArray(data.logs)) setLogs(data.logs);
-        })
-        .catch(() => {});
+      safeFetchJson<{ logs?: LogEntry[] }>('/api/logs?limit=120').then((res) => {
+        if (active && res.ok && Array.isArray(res.data?.logs)) setLogs(res.data.logs);
+      });
     };
     loadLogs();
     const id = setInterval(loadLogs, 2500);
@@ -123,42 +120,38 @@ export default function App() {
 
   const sendPost = async (url: string, body?: Record<string, unknown>) => {
     setActionMsg(null);
-    try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (authToken) headers.Authorization = `Bearer ${authToken}`;
-      const res = await fetch(apiUrl(url), {
-        method: 'POST',
-        headers,
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
-      setActionMsg(data.message || data.error || (res.ok ? 'Action completed' : 'Action rejected'));
-    } catch (err) {
-      setActionMsg(`Request failed: ${(err as Error).message}`);
-    }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const res = await safeFetchJson<{ ok?: boolean; message?: string; error?: string }>(url, {
+      method: 'POST',
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    setActionMsg(
+      res.data?.message ||
+        res.error ||
+        (res.ok ? 'Action completed' : 'Action rejected')
+    );
   };
 
   const runReplayBacktest = async () => {
     setBtLoading(true);
     setActionMsg(null);
     try {
-      const res = await fetch(apiUrl('/api/backtest'), {
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        summary?: BacktestSummary;
+        error?: string;
+      }>('/api/backtest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ growthRate: btGrowthRate, startingBalance: 1000 }),
       });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        summary?: BacktestSummary;
-        error?: string;
-      };
-      if (data.ok && data.summary) {
-        setBtResult(data.summary);
+      if (res.ok && res.data?.ok && res.data.summary) {
+        setBtResult(res.data.summary);
       } else {
-        setActionMsg(data.error || 'Backtest could not run');
+        setActionMsg(res.error || res.data?.error || 'Backtest could not run');
       }
-    } catch (err) {
-      setActionMsg(`Backtest failed: ${(err as Error).message}`);
     } finally {
       setBtLoading(false);
     }

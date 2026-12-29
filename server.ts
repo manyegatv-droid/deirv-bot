@@ -76,6 +76,35 @@ async function bootstrap() {
   app.use('/api', createApiRouter(orchestrator, platformStore));
   app.use('/api', createCommercialRouter({ platformStore, orchestrator }));
 
+  // Ensure every unknown /api/* path returns valid JSON (never empty body or HTML)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API route not found' });
+  });
+
+  // Global JSON error handler (catches malformed JSON request bodies and unexpected errors)
+  app.use(
+    (err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const typed = err as { status?: number; statusCode?: number; type?: string; message?: string };
+      const status = typed?.status ?? typed?.statusCode ?? 500;
+      if (typed?.type === 'entity.parse.failed' || (err instanceof SyntaxError && status === 400)) {
+        res.status(400).json({ ok: false, error: 'Invalid JSON request body' });
+        return;
+      }
+      if (req.path.startsWith('/api') || req.path === '/health') {
+        res.status(status >= 400 && status < 600 ? status : 500).json({
+          ok: false,
+          error: status >= 500 ? 'Internal server error' : typed?.message || 'Request error',
+        });
+        return;
+      }
+      next(err);
+    }
+  );
+
   const server = http.createServer(app);
 
   // Real-time WebSocket hub on the same HTTP server (port 3000)

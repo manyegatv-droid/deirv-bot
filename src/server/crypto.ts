@@ -4,25 +4,79 @@ import crypto from 'node:crypto';
 const fallbackSessionSecret = crypto.randomBytes(32);
 const fallbackEncryptionKey = crypto.randomBytes(32);
 
+export type EncryptionKeyFormat = 'hex_32b' | 'base64_32b' | 'passphrase_sha256' | 'ephemeral';
+
+export interface KeyDiagnostics {
+  sessionSecretConfigured: boolean;
+  encryptionKeyConfigured: boolean;
+  encryptionKeyFormat: EncryptionKeyFormat;
+  ephemeralKeysActive: boolean;
+}
+
+function parseEncryptionKey(raw: string | undefined): { key: Buffer | null; format: EncryptionKeyFormat } {
+  const val = (raw || '').trim();
+  if (!val) return { key: null, format: 'ephemeral' };
+
+  // 1) 64-character hex string => exact 32 bytes
+  if (/^[0-9a-fA-F]{64}$/.test(val)) {
+    return { key: Buffer.from(val, 'hex'), format: 'hex_32b' };
+  }
+
+  // 2) Standard/URL base64 decoding to exact 32 bytes
+  if (/^[A-Za-z0-9+/=_-]{43,44}$/.test(val)) {
+    try {
+      const normalized = val.replace(/-/g, '+').replace(/_/g, '/');
+      const decoded = Buffer.from(normalized, 'base64');
+      if (decoded.length === 32) {
+        return { key: decoded, format: 'base64_32b' };
+      }
+    } catch {
+      // Fall through to passphrase check
+    }
+  }
+
+  // 3) Strong passphrase (16+ chars) => SHA-256 derived 32-byte key
+  if (val.length >= 16) {
+    return { key: crypto.createHash('sha256').update(val).digest(), format: 'passphrase_sha256' };
+  }
+
+  return { key: null, format: 'ephemeral' };
+}
+
 function getSessionSecret(): Buffer {
-  const envVal = process.env.SESSION_SECRET;
-  if (envVal && envVal.length >= 16) {
+  const envVal = (process.env.SESSION_SECRET || '').trim();
+  if (envVal.length >= 16) {
     return crypto.createHash('sha256').update(envVal).digest();
   }
   return fallbackSessionSecret;
 }
 
 function getEncryptionKey(): Buffer {
-  const envVal = process.env.ENCRYPTION_KEY;
-  if (envVal && envVal.length >= 16) {
-    return crypto.createHash('sha256').update(envVal).digest();
-  }
-  return fallbackEncryptionKey;
+  const parsed = parseEncryptionKey(process.env.ENCRYPTION_KEY);
+  return parsed.key ?? fallbackEncryptionKey;
+}
+
+export function getKeyDiagnostics(): KeyDiagnostics {
+  const sessionSecretConfigured = (process.env.SESSION_SECRET || '').trim().length >= 16;
+  const enc = parseEncryptionKey(process.env.ENCRYPTION_KEY);
+  const encryptionKeyConfigured = enc.key !== null;
+  return {
+    sessionSecretConfigured,
+    encryptionKeyConfigured,
+    encryptionKeyFormat: enc.format,
+    ephemeralKeysActive: !sessionSecretConfigured || !encryptionKeyConfigured,
+  };
 }
 
 export function isUsingEphemeralKeys(): boolean {
-  return !(process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) ||
-    !(process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.length >= 16);
+  return getKeyDiagnostics().ephemeralKeysActive;
+}
+
+/** Constant-time string comparison via SHA-256 digest to avoid leaking length or prefix. */
+export function safeTimingEqual(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
 }
 
 /** Hashes passwords with Node's native scrypt and a unique 16-byte random salt. */

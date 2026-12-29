@@ -2,20 +2,19 @@ import { useEffect, useState } from 'react';
 import { Download } from 'lucide-react';
 import type { ReportsBundle } from '../../engine/reports';
 import type { TradeRecord } from '../../shared/types';
-import { apiUrl } from '../config';
+import { apiUrl, safeFetchJson } from '../config';
 
 export function ReportsPanel() {
   const [bundle, setBundle] = useState<ReportsBundle | null>(null);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
 
   useEffect(() => {
-    fetch(apiUrl('/api/reports/summary'))
-      .then((r) => r.json())
-      .then((data: { ok?: boolean; summary?: ReportsBundle; trades?: TradeRecord[] }) => {
-        if (data.ok && data.summary) setBundle(data.summary);
-        if (Array.isArray(data.trades)) setTrades(data.trades);
-      })
-      .catch(() => {});
+    safeFetchJson<{ ok?: boolean; summary?: ReportsBundle; trades?: TradeRecord[] }>(
+      '/api/reports/summary'
+    ).then((res) => {
+      if (res.ok && res.data?.ok && res.data.summary) setBundle(res.data.summary);
+      if (res.ok && Array.isArray(res.data?.trades)) setTrades(res.data.trades);
+    });
   }, []);
 
   const exportLink = (kind: 'trades' | 'daily' | 'logs' | 'risk', label: string) => (

@@ -10,6 +10,7 @@ import type {
   Tick,
 } from '../shared/types';
 import { ALLOWED_GROWTH_RATES, loadEngineConfig, type EngineEnvConfig } from './config';
+import { createDerivDemoOtpSession } from './derivAuth';
 import { DerivWsClient, type DerivOpenContractData } from './derivClient';
 import { evaluateEarlySale } from './earlySale';
 import { EnsembleEngine } from './ensemble';
@@ -76,6 +77,9 @@ export class ApexTradingOrchestrator {
   private sellInFlight = false;
   private lastSellAttemptAt = 0;
   private evalTimer: NodeJS.Timeout | null = null;
+  private authReconnectTimer: NodeJS.Timeout | null = null;
+  private authReconnectAttempts = 0;
+  private authSocketMode: 'none' | 'otp' | 'legacy' = 'none';
   private authRejectedLive = false;
 
   private readonly snapshotListeners = new Set<(snap: EngineSnapshot) => void>();
@@ -162,11 +166,14 @@ export class ApexTradingOrchestrator {
     });
 
     // 2. Separate authenticated WebSocket (demo execution, portfolio, open contract stream)
+    // Uses skipAutoReconnect because modern Deriv OTP URLs are single-use (120s TTL);
+    // reconnects always request a fresh OTP via verifyDemoAccountAndReconcile().
     this.authClient = new DerivWsClient({
       label: 'demo-auth',
       wsUrl: this.config.derivWsUrl,
       appId: this.config.derivAppId,
       logger: this.logger,
+      skipAutoReconnect: this.config.derivAuthMode !== 'legacy_ws',
       events: {
         onStatus: (status, err) => {
           this.authStatus = status;
@@ -178,6 +185,18 @@ export class ApexTradingOrchestrator {
               this.demoVerificationStatus = 'unverified';
               this.demoVerificationNote = 'Authenticated connection dropped — re-verification pending on reconnect';
             }
+            if (
+              status === 'disconnected' &&
+              this.running &&
+              this.config.derivApiToken &&
+              !this.authRejectedLive &&
+              this.config.derivAuthMode !== 'legacy_ws'
+            ) {
+              this.scheduleAuthReconnect();
+            }
+          } else {
+            this.authReconnectAttempts = 0;
+            this.clearAuthReconnectTimer();
           }
           this.broadcast();
         },
@@ -192,7 +211,7 @@ export class ApexTradingOrchestrator {
           this.broadcast();
         },
         onReconnected: () => {
-          if (this.config.derivApiToken && !this.authRejectedLive) {
+          if (this.config.derivApiToken && !this.authRejectedLive && this.authSocketMode === 'legacy') {
             this.logger.info('system', 'Authenticated Deriv socket reconnected — re-verifying demo account & reconciling');
             this.verifyDemoAccountAndReconcile().catch((err) => {
               this.logger.error('system', `Auth reconnect reconciliation failed: ${(err as Error).message}`);
@@ -201,6 +220,26 @@ export class ApexTradingOrchestrator {
         },
       },
     });
+  }
+
+  private clearAuthReconnectTimer(): void {
+    if (this.authReconnectTimer) {
+      clearTimeout(this.authReconnectTimer);
+      this.authReconnectTimer = null;
+    }
+  }
+
+  private scheduleAuthReconnect(): void {
+    if (this.authReconnectTimer || !this.running || this.authRejectedLive) return;
+    const delayMs = Math.min(30000, 2000 * Math.pow(2, Math.min(this.authReconnectAttempts, 4)));
+    this.authReconnectAttempts += 1;
+    this.authReconnectTimer = setTimeout(() => {
+      this.authReconnectTimer = null;
+      if (!this.running || this.authRejectedLive || !this.config.derivApiToken) return;
+      this.verifyDemoAccountAndReconcile().catch((err) => {
+        this.logger.error('api', `Scheduled demo auth reconnect failed: ${(err as Error).message}`);
+      });
+    }, delayMs);
   }
 
   onSnapshot(listener: (snap: EngineSnapshot) => void): () => void {
@@ -227,7 +266,6 @@ export class ApexTradingOrchestrator {
     // Connect separate authenticated demo channel only when backend token is configured
     if (this.config.derivApiToken) {
       try {
-        await this.authClient.connect();
         await this.verifyDemoAccountAndReconcile();
       } catch (err) {
         this.demoVerificationStatus = 'failed';
@@ -251,6 +289,7 @@ export class ApexTradingOrchestrator {
   stop(): void {
     this.running = false;
     this.automationEnabled = false;
+    this.clearAuthReconnectTimer();
     if (this.evalTimer) {
       clearInterval(this.evalTimer);
       this.evalTimer = null;
@@ -266,6 +305,7 @@ export class ApexTradingOrchestrator {
    * to a virtual DEMO account before allowing automated trading.
    */
   async verifyDemoAccountAndReconcile(): Promise<{ ok: boolean; message: string; status: DemoVerificationStatus }> {
+    this.clearAuthReconnectTimer();
     if (!this.config.derivApiToken) {
       this.demoVerificationStatus = 'no_token';
       this.demoVerificationNote = 'No DERIV_API_TOKEN configured in backend environment variables';
@@ -274,13 +314,110 @@ export class ApexTradingOrchestrator {
       return { ok: false, message: this.demoVerificationNote, status: this.demoVerificationStatus };
     }
 
+    if (this.authRejectedLive) {
+      return {
+        ok: false,
+        message: this.demoVerificationNote || 'Real-money account rejected permanently.',
+        status: 'rejected_live',
+      };
+    }
+
     this.demoVerificationStatus = 'verifying';
-    this.demoVerificationNote = 'Verifying Deriv account identity via backend token...';
+    this.demoVerificationNote = 'Verifying Deriv DEMO account identity via backend token...';
     this.broadcast();
 
+    const isModernPublicWs = /\/trading\/v1\/options\/ws\//i.test(this.config.derivWsUrl);
+    const shouldTryOtp =
+      this.config.derivAuthMode === 'otp_rest' ||
+      (this.config.derivAuthMode === 'auto' && (isModernPublicWs || !/websockets\/v3/i.test(this.config.derivWsUrl)));
+
+    let lastOtpError: string | null = null;
+
+    if (shouldTryOtp) {
+      const otpRes = await createDerivDemoOtpSession({
+        restBaseUrl: this.config.derivRestBaseUrl,
+        appId: this.config.derivAppId,
+        token: this.config.derivApiToken,
+      });
+
+      if (otpRes.ok) {
+        try {
+          const otpMatch = otpRes.wsUrl.match(/[?&]otp=([^&]+)/i);
+          if (otpMatch?.[1]) {
+            this.logger.registerSecret(decodeURIComponent(otpMatch[1]));
+          }
+          this.authSocketMode = 'otp';
+          this.authClient.disconnect();
+          await this.authClient.connect(otpRes.wsUrl);
+
+          const bal = await this.authClient.getBalance();
+          await this.authClient.subscribeBalance().catch(() => {});
+
+          this.accountLoginId = otpRes.account.accountId;
+          this.accountBalance = bal.balance;
+          this.accountCurrency = bal.currency || otpRes.account.currency;
+          this.accountIsVirtual = true;
+          this.authRejectedLive = false;
+          this.accountAuthorized = true;
+          this.demoVerificationStatus = 'verified_demo';
+          this.demoVerifiedAt = Date.now();
+          this.demoVerificationNote = `Verified Deriv DEMO account ${otpRes.account.accountId} via Options API OTP (${this.accountCurrency})`;
+          this.riskEngine.setDemoVerified(true);
+          this.riskEngine.setAccountBalance(this.accountBalance, this.accountCurrency);
+          this.logger.info('api', this.demoVerificationNote);
+
+          const reconcileRes = await this.reconcileOpenContracts();
+          this.broadcast();
+          if (!reconcileRes.ok) {
+            return {
+              ok: true,
+              message: `${this.demoVerificationNote}, reconciliation pending: ${reconcileRes.message}`,
+              status: 'verified_demo',
+            };
+          }
+          return { ok: true, message: this.demoVerificationNote, status: 'verified_demo' };
+        } catch (err) {
+          this.accountAuthorized = false;
+          this.riskEngine.setDemoVerified(false);
+          this.demoVerificationStatus = 'failed';
+          this.demoVerificationNote = `Deriv OTP WebSocket failed: ${(err as Error).message}`;
+          this.logger.error('api', this.demoVerificationNote);
+          this.broadcast();
+          return { ok: false, message: this.demoVerificationNote, status: 'failed' };
+        }
+      }
+
+      if (otpRes.reason === 'rejected_live') {
+        this.authRejectedLive = true;
+        this.accountAuthorized = false;
+        this.automationEnabled = false;
+        this.riskEngine.setDemoVerified(false);
+        this.demoVerificationStatus = 'rejected_live';
+        this.demoVerificationNote = otpRes.message;
+        this.riskEngine.triggerEmergencyShutdown(this.demoVerificationNote);
+        this.authClient.disconnect();
+        this.broadcast();
+        return { ok: false, message: this.demoVerificationNote, status: 'rejected_live' };
+      }
+
+      lastOtpError = otpRes.message;
+      // Do NOT fall back to legacy WS if explicitly set to otp_rest or if configured URL is modern Options public WS (legacy /v3 returns HTTP 530)
+      if (this.config.derivAuthMode === 'otp_rest' || isModernPublicWs) {
+        this.accountAuthorized = false;
+        this.riskEngine.setDemoVerified(false);
+        this.demoVerificationStatus = 'failed';
+        this.demoVerificationNote = `Demo verification failed: ${otpRes.message}`;
+        this.logger.error('api', this.demoVerificationNote);
+        this.broadcast();
+        return { ok: false, message: this.demoVerificationNote, status: 'failed' };
+      }
+    }
+
+    // Legacy WebSocket v3 authorize flow (used for mock WS servers or explicit DERIV_AUTH_MODE=legacy_ws)
     try {
+      this.authSocketMode = 'legacy';
       if (!this.authClient.isOpen()) {
-        await this.authClient.connect();
+        await this.authClient.connect(this.config.derivWsUrl);
       }
       const auth = await this.authClient.authorize(this.config.derivApiToken);
       const isVirtualFlag = auth.is_virtual === 1;
@@ -332,7 +469,8 @@ export class ApexTradingOrchestrator {
       this.accountAuthorized = false;
       this.riskEngine.setDemoVerified(false);
       this.demoVerificationStatus = 'failed';
-      this.demoVerificationNote = `Verification failed: ${(err as Error).message}`;
+      const detail = lastOtpError ? `${(err as Error).message} (OTP flow: ${lastOtpError})` : (err as Error).message;
+      this.demoVerificationNote = `Verification failed: ${detail}`;
       this.logger.error('api', this.demoVerificationNote);
       this.broadcast();
       return { ok: false, message: this.demoVerificationNote, status: 'failed' };

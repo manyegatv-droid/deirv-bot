@@ -3,6 +3,9 @@ import type { EnsembleWeights, GrowthRate, RiskConfig, TradingMode } from '../sh
 
 export const ALLOWED_GROWTH_RATES: readonly GrowthRate[] = [0.01, 0.02, 0.03, 0.04, 0.05] as const;
 
+export const DEFAULT_DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
+export const DEFAULT_DERIV_REST_BASE_URL = 'https://api.derivws.com';
+
 export const DEFAULT_ENSEMBLE_WEIGHTS: EnsembleWeights = {
   barrier_safety: 25,
   volatility_suitability: 20,
@@ -26,9 +29,13 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   minBarrierSafetyScore: 70,
 };
 
+export type DerivAuthMode = 'auto' | 'otp_rest' | 'legacy_ws';
+
 export interface EngineEnvConfig {
   derivAppId: string;
   derivWsUrl: string;
+  derivRestBaseUrl: string;
+  derivAuthMode: DerivAuthMode;
   derivApiToken: string;
   tradingMode: TradingMode;
   allowLiveTrading: boolean;
@@ -39,8 +46,12 @@ export interface EngineEnvConfig {
   weights: EnsembleWeights;
 }
 
+/**
+ * Validates both current alphanumeric Deriv App IDs (e.g. "35nfWNACuUXRaMKxR0FrA")
+ * and legacy numeric App IDs (e.g. "1089").
+ */
 export function isValidDerivAppId(value: string): boolean {
-  return /^[0-9]{1,12}$/.test(value.trim());
+  return /^[A-Za-z0-9_-]{1,64}$/.test(value.trim());
 }
 
 function parseNumber(val: string | undefined, fallback: number, min: number, max: number): number {
@@ -52,7 +63,6 @@ function parseNumber(val: string | undefined, fallback: number, min: number, max
 
 export function loadEngineConfig(): EngineEnvConfig {
   // Demo-only safety lock: real-money trading is permanently disabled in this build
-  // regardless of TRADING_MODE or ALLOW_LIVE_TRADING env vars.
   const tradingMode: TradingMode = 'demo';
   const allowLiveTrading = false;
 
@@ -79,11 +89,23 @@ export function loadEngineConfig(): EngineEnvConfig {
       ? process.env.DEFAULT_SYMBOL
       : enabledSymbols[4] || enabledSymbols[0] || 'R_100';
 
-  const rawWsUrl = process.env.DERIV_WS_URL || 'wss://ws.derivws.com/websockets/v3';
+  const rawWsUrl = (process.env.DERIV_WS_URL || DEFAULT_DERIV_PUBLIC_WS_URL).trim();
   const derivWsUrl =
     rawWsUrl.startsWith('wss://') || rawWsUrl.startsWith('ws://')
       ? rawWsUrl
-      : 'wss://ws.derivws.com/websockets/v3';
+      : DEFAULT_DERIV_PUBLIC_WS_URL;
+
+  const rawRestUrl = (process.env.DERIV_REST_BASE_URL || DEFAULT_DERIV_REST_BASE_URL)
+    .trim()
+    .replace(/\/+$/, '');
+  const derivRestBaseUrl =
+    rawRestUrl.startsWith('https://') || rawRestUrl.startsWith('http://')
+      ? rawRestUrl
+      : DEFAULT_DERIV_REST_BASE_URL;
+
+  const rawAuthMode = (process.env.DERIV_AUTH_MODE || 'auto').trim().toLowerCase();
+  const derivAuthMode: DerivAuthMode =
+    rawAuthMode === 'otp_rest' || rawAuthMode === 'legacy_ws' ? rawAuthMode : 'auto';
 
   const rawAppId = (process.env.DERIV_APP_ID || '1089').trim();
   const derivAppId = isValidDerivAppId(rawAppId) ? rawAppId : '1089';
@@ -91,6 +113,8 @@ export function loadEngineConfig(): EngineEnvConfig {
   return {
     derivAppId,
     derivWsUrl,
+    derivRestBaseUrl,
+    derivAuthMode,
     derivApiToken: (process.env.DERIV_API_TOKEN || '').trim(),
     tradingMode,
     allowLiveTrading,

@@ -218,6 +218,35 @@ export class PlatformStore {
     return this.data.users.some((u) => u.role === 'admin');
   }
 
+  getAdminUser(): CustomerUser | null {
+    return this.data.users.find((u) => u.role === 'admin') ?? null;
+  }
+
+  updatePassword(
+    userId: string,
+    newPassword: string,
+    options?: { keepSessionId?: string; reason?: string }
+  ): boolean {
+    const user = this.getUserById(userId);
+    if (!user) return false;
+    user.passwordHash = hashPassword(newPassword);
+    let revokedCount = 0;
+    for (const s of this.data.sessions) {
+      if (s.userId === userId && !s.revoked && s.id !== options?.keepSessionId) {
+        s.revoked = true;
+        revokedCount += 1;
+      }
+    }
+    this.addAudit(
+      userId,
+      userId,
+      options?.reason === 'admin_recovery' ? 'ADMIN_PASSWORD_RECOVERED' : 'PASSWORD_CHANGED',
+      `Updated password hash (scrypt) and revoked ${revokedCount} session(s)`
+    );
+    this.save();
+    return true;
+  }
+
   createUser(params: {
     email: string;
     fullName: string;
@@ -351,7 +380,7 @@ export class PlatformStore {
       customerId: params.customerId,
       accountLabel: params.accountLabel.trim().slice(0, 80),
       isVirtual: params.isVirtual,
-      appId: params.appId.replace(/[^0-9]/g, '') || '1089',
+      appId: params.appId.trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || '1089',
       encryptedToken: encryptSecret(params.token.trim()),
       maskedToken: maskSecret(params.token.trim()),
       connectedAt: Date.now(),

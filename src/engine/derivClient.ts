@@ -1,6 +1,6 @@
 import WebSocket from 'ws';
 import type { GrowthRate } from '../shared/types';
-import { ALLOWED_GROWTH_RATES } from './config';
+import { ALLOWED_GROWTH_RATES, isValidDerivAppId } from './config';
 import type { EngineLogger } from './logger';
 
 export interface DerivResponse {
@@ -109,16 +109,22 @@ interface PendingRequest {
   msgType: string;
 }
 
+function redactUrlForLog(url: string): string {
+  return url.replace(/([?&]otp=)[^&]+/gi, '$1[REDACTED]');
+}
+
 /**
- * Hardened official Deriv WebSocket v3 client.
- * - Supports isolated public market-data and authenticated execution connections.
- * - Heartbeat watchdog detects silent dead sockets and reconnects with backoff.
- * - Never logs API tokens or credentials.
+ * Hardened official Deriv WebSocket client supporting:
+ * - Current Options API public endpoint (wss://api.derivws.com/trading/v1/options/ws/public)
+ * - Current Options API OTP demo endpoint (wss://api.derivws.com/trading/v1/options/ws/demo?otp=...)
+ * - Legacy WebSocket v3 endpoints (?app_id=...)
+ * - Alphanumeric & numeric Deriv app IDs
+ * - Heartbeat watchdog & automatic backoff reconnection
  */
 export class DerivWsClient {
   private ws: WebSocket | null = null;
   private readonly label: string;
-  private readonly wsUrl: string;
+  private wsUrl: string;
   private readonly appId: string;
   private readonly logger: EngineLogger;
   private readonly events: DerivClientEvents;
@@ -134,6 +140,7 @@ export class DerivWsClient {
   private readonly activeSubscriptions = new Map<string, string>();
   private hasConnectedOnce = false;
   private lastMessageAt: number | null = null;
+  private skipAutoReconnect = false;
 
   constructor(options: {
     label?: string;
@@ -144,9 +151,10 @@ export class DerivWsClient {
     requestTimeoutMs?: number;
     pingIntervalMs?: number;
     heartbeatTimeoutMs?: number;
+    skipAutoReconnect?: boolean;
   }) {
-    if (!/^[0-9]{1,12}$/.test(options.appId.trim())) {
-      throw new Error(`Invalid numeric Deriv app_id: ${options.appId}`);
+    if (!isValidDerivAppId(options.appId)) {
+      throw new Error(`Invalid Deriv app_id format: ${options.appId}`);
     }
     this.label = options.label ?? 'deriv';
     this.wsUrl = options.wsUrl;
@@ -156,6 +164,7 @@ export class DerivWsClient {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 12000;
     this.pingIntervalMs = options.pingIntervalMs ?? 20000;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 55000;
+    this.skipAutoReconnect = Boolean(options.skipAutoReconnect);
   }
 
   getAppId(): string {
@@ -166,7 +175,19 @@ export class DerivWsClient {
     return this.lastMessageAt;
   }
 
+  setWsUrl(nextUrl: string): void {
+    this.wsUrl = nextUrl;
+  }
+
   getFullUrl(): string {
+    // Do NOT append app_id to OTP URLs or the Options API public WS URL
+    if (
+      /[?&]otp=/i.test(this.wsUrl) ||
+      /\/trading\/v1\/options\/ws\/(public|demo|real)/i.test(this.wsUrl) ||
+      /[?&]app_id=/i.test(this.wsUrl)
+    ) {
+      return this.wsUrl;
+    }
     const sep = this.wsUrl.includes('?') ? '&' : '?';
     return `${this.wsUrl}${sep}app_id=${encodeURIComponent(this.appId)}`;
   }
@@ -175,8 +196,11 @@ export class DerivWsClient {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
-  async connect(): Promise<void> {
-    this.shouldReconnect = true;
+  async connect(overrideUrl?: string): Promise<void> {
+    if (overrideUrl) {
+      this.wsUrl = overrideUrl;
+    }
+    this.shouldReconnect = !this.skipAutoReconnect;
     this.clearReconnectTimer();
 
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -216,7 +240,7 @@ export class DerivWsClient {
         this.events.onHeartbeat?.(this.lastMessageAt);
         this.startPing();
         this.events.onStatus?.('connected', null, 0);
-        this.logger.info('api', `[${this.label}] Connected to Deriv WebSocket (${this.wsUrl})`);
+        this.logger.info('api', `[${this.label}] Connected to Deriv WebSocket (${redactUrlForLog(url)})`);
         if (!settled) {
           settled = true;
           resolve();
@@ -326,12 +350,12 @@ export class DerivWsClient {
         try {
           this.ws?.terminate();
         } catch {
-          // Close listener handles reconnect
+          // Close handler triggers reconnect
         }
         return;
       }
       this.send({ ping: 1 }).catch(() => {
-        // Ping error handled by timeout/close handlers
+        // Handled by timeout/close handlers
       });
     }, this.pingIntervalMs);
   }
@@ -523,22 +547,24 @@ export class DerivWsClient {
       return { hasAccumulator: false, minStake: null, maxStake: null, supportedGrowthRates: [] };
     }
     const minStakes = accu
-      .map((c) => Number(c.min_contract_stake ?? c.min_stake))
+      .map((c) => Number(c.min_contract_stake ?? c.min_stake ?? c.default_stake))
       .filter((n) => Number.isFinite(n) && n > 0);
     const maxStakes = accu
       .map((c) => Number(c.max_contract_stake ?? c.max_stake))
       .filter((n) => Number.isFinite(n) && n > 0);
 
-    // Derive supported growth rates if returned by Deriv API
+    // Support both current Deriv Options API `growth_rate_range` and legacy `growth_rate`
     const foundRates = new Set<GrowthRate>();
     for (const c of accu) {
-      const list = c.growth_rate;
-      if (Array.isArray(list)) {
-        for (const r of list) {
-          const num = Number(r);
-          if ((ALLOWED_GROWTH_RATES as readonly number[]).includes(num)) {
-            foundRates.add(num as GrowthRate);
-          }
+      const list = Array.isArray(c.growth_rate_range)
+        ? c.growth_rate_range
+        : Array.isArray(c.growth_rate)
+          ? c.growth_rate
+          : [];
+      for (const r of list) {
+        const num = Number(r);
+        if ((ALLOWED_GROWTH_RATES as readonly number[]).includes(num)) {
+          foundRates.add(num as GrowthRate);
         }
       }
     }

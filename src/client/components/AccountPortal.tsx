@@ -7,7 +7,7 @@ import type {
   SessionRecord,
   SubscriptionRecord,
 } from '../../server/platformStore';
-import { apiUrl } from '../config';
+import { safeFetchJson } from '../config';
 
 interface SafeUser {
   id: string;
@@ -52,8 +52,8 @@ export function AccountPortal({ authToken, onAuthChange, preselectedPlanId }: Pr
   const [verifyKey, setVerifyKey] = useState('');
 
   const authFetch = useCallback(
-    (url: string, init?: RequestInit) =>
-      fetch(apiUrl(url), {
+    <T = Record<string, unknown>>(url: string, init?: RequestInit) =>
+      safeFetchJson<T>(url, {
         ...init,
         headers: {
           'Content-Type': 'application/json',
@@ -70,34 +70,32 @@ export function AccountPortal({ authToken, onAuthChange, preselectedPlanId }: Pr
       return;
     }
     const [meRes, sessRes, audRes] = await Promise.all([
-      authFetch('/api/auth/me'),
-      authFetch('/api/customer/sessions'),
-      authFetch('/api/customer/audit-logs'),
+      authFetch<{
+        user: SafeUser;
+        license: LicenseRecord | null;
+        derivVault: Omit<DerivVaultEntry, 'encryptedToken'> | null;
+        subscriptions: SubscriptionRecord[];
+      }>('/api/auth/me'),
+      authFetch<{ sessions: SessionRecord[]; currentSessionId: string }>('/api/customer/sessions'),
+      authFetch<{ logs: AuditLogEntry[] }>('/api/customer/audit-logs'),
     ]);
-    if (!meRes.ok) {
+    if (!meRes.ok || !meRes.data) {
       onAuthChange(null, null);
+      if (meRes.error) setMsg(meRes.error);
       return;
     }
-    const me = (await meRes.json()) as {
-      user: SafeUser;
-      license: LicenseRecord | null;
-      derivVault: Omit<DerivVaultEntry, 'encryptedToken'> | null;
-      subscriptions: SubscriptionRecord[];
-    };
-    setUser(me.user);
-    setLicense(me.license);
-    setVault(me.derivVault);
-    setSubs(me.subscriptions || []);
-    onAuthChange(authToken, me.user);
+    setUser(meRes.data.user);
+    setLicense(meRes.data.license);
+    setVault(meRes.data.derivVault);
+    setSubs(meRes.data.subscriptions || []);
+    onAuthChange(authToken, meRes.data.user);
 
-    if (sessRes.ok) {
-      const sd = (await sessRes.json()) as { sessions: SessionRecord[]; currentSessionId: string };
-      setSessions(sd.sessions || []);
-      setCurrentSid(sd.currentSessionId || '');
+    if (sessRes.ok && sessRes.data) {
+      setSessions(sessRes.data.sessions || []);
+      setCurrentSid(sessRes.data.currentSessionId || '');
     }
-    if (audRes.ok) {
-      const ad = (await audRes.json()) as { logs: AuditLogEntry[] };
-      setAuditLogs(ad.logs || []);
+    if (audRes.ok && audRes.data) {
+      setAuditLogs(audRes.data.logs || []);
     }
   }, [authToken, authFetch, onAuthChange]);
 
@@ -110,18 +108,20 @@ export function AccountPortal({ authToken, onAuthChange, preselectedPlanId }: Pr
     setMsg(null);
     const endpoint = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
     const body = mode === 'login' ? { email, password } : { email, fullName, password };
-    const res = await fetch(apiUrl(endpoint), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const data = (await res.json()) as { ok?: boolean; token?: string; user?: SafeUser; error?: string };
-    if (!res.ok || !data.token || !data.user) {
-      setMsg(data.error || 'Authentication failed');
+    const res = await safeFetchJson<{ ok?: boolean; token?: string; user?: SafeUser; error?: string }>(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }
+    );
+    if (!res.ok || !res.data?.token || !res.data.user) {
+      setMsg(res.error || 'Authentication failed');
       return;
     }
     setPassword('');
-    onAuthChange(data.token, data.user);
+    onAuthChange(res.data.token, res.data.user);
     setMsg(mode === 'login' ? 'Signed in securely (in-memory session).' : 'Account created with Starter Demo license.');
   };
 
@@ -135,7 +135,7 @@ export function AccountPortal({ authToken, onAuthChange, preselectedPlanId }: Pr
   const handleSaveDeriv = async (e: FormEvent) => {
     e.preventDefault();
     setMsg(null);
-    const res = await authFetch('/api/customer/deriv', {
+    const res = await authFetch<{ ok?: boolean; error?: string }>('/api/customer/deriv', {
       method: 'POST',
       body: JSON.stringify({
         token: derivToken,
@@ -144,9 +144,8 @@ export function AccountPortal({ authToken, onAuthChange, preselectedPlanId }: Pr
         appId: derivAppId,
       }),
     });
-    const data = (await res.json()) as { ok?: boolean; error?: string };
     if (!res.ok) {
-      setMsg(data.error || 'Failed to save token');
+      setMsg(res.error || 'Failed to save token');
       return;
     }
     setDerivToken('');
@@ -155,30 +154,27 @@ export function AccountPortal({ authToken, onAuthChange, preselectedPlanId }: Pr
   };
 
   const handleRevokeDeriv = async () => {
-    const res = await authFetch('/api/customer/deriv', { method: 'DELETE' });
-    const data = (await res.json()) as { message?: string };
-    setMsg(data.message || 'Revoked.');
+    const res = await authFetch<{ message?: string }>('/api/customer/deriv', { method: 'DELETE' });
+    setMsg(res.data?.message || res.error || 'Revoked.');
     loadAccount();
   };
 
   const handleSubscribe = async (planId: string) => {
-    const res = await authFetch('/api/customer/subscribe', {
+    const res = await authFetch<{ message?: string; error?: string }>('/api/customer/subscribe', {
       method: 'POST',
       body: JSON.stringify({ planId }),
     });
-    const data = (await res.json()) as { message?: string; error?: string };
-    setMsg(data.message || data.error || 'Updated subscription.');
+    setMsg(res.data?.message || res.error || 'Updated subscription.');
     loadAccount();
   };
 
   const handleVerifyLicense = async (e: FormEvent) => {
     e.preventDefault();
-    const res = await authFetch('/api/customer/license/verify', {
+    const res = await authFetch<{ reason?: string; error?: string }>('/api/customer/license/verify', {
       method: 'POST',
       body: JSON.stringify({ key: verifyKey }),
     });
-    const data = (await res.json()) as { reason?: string; error?: string };
-    setMsg(data.reason || data.error || 'Checked.');
+    setMsg(res.data?.reason || res.error || 'Checked.');
   };
 
   const handleAcceptConsent = async () => {
@@ -186,6 +182,8 @@ export function AccountPortal({ authToken, onAuthChange, preselectedPlanId }: Pr
     if (res.ok) {
       setMsg('Recorded risk disclosure, terms, privacy policy, and Kenya DPA 2019 notice acceptance.');
       loadAccount();
+    } else if (res.error) {
+      setMsg(res.error);
     }
   };
 
