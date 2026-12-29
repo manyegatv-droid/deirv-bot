@@ -63,14 +63,17 @@ async function bootstrap() {
       ok: true,
       service: 'apex-accumulator-scalper-ai',
       uptimeSec: Math.round(process.uptime()),
-      tradingMode: snap.tradingMode,
-      derivConnection: snap.connection.status,
+      tradingMode: 'demo',
+      derivPublicConnection: snap.connection.status,
+      derivAuthConnection: snap.account.authConnectionStatus,
+      demoVerified: snap.account.demoVerificationStatus === 'verified_demo',
       dataHealthy: snap.dataQuality.isHealthy,
+      executionUncertain: snap.risk.executionUncertain,
     });
   });
 
   // REST API routes (Phase 1 engine + Phase 2 learning/reports + Phase 3 commercial platform)
-  app.use('/api', createApiRouter(orchestrator));
+  app.use('/api', createApiRouter(orchestrator, platformStore));
   app.use('/api', createCommercialRouter({ platformStore, orchestrator }));
 
   const server = http.createServer(app);

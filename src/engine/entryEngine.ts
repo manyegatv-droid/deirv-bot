@@ -3,6 +3,7 @@ import type {
   AccumulatorEvaluation,
   AccumulatorQuote,
   EnsembleDecision,
+  ExecutionStatusSnapshot,
   GrowthRate,
   OpenContractState,
   TradeRecord,
@@ -26,9 +27,19 @@ export interface EntryExecutionResult {
   trade: TradeRecord | null;
 }
 
+const KNOWN_BUY_REJECTION_CODES = new Set([
+  'InvalidContractProposal',
+  'ContractBuyValidationError',
+  'PriceMoved',
+  'InsufficientBalance',
+  'InvalidToken',
+  'OfferingsValidationError',
+  'MarketIsClosed',
+]);
+
 /**
  * Automated 12-step entry pipeline with strict idempotency protection
- * to prevent duplicate purchases on retries or network hiccups.
+ * and execution-uncertainty halting so network timeouts never duplicate orders.
  */
 export class EntryEngine {
   private readonly marketData: MarketDataEngine;
@@ -36,6 +47,7 @@ export class EntryEngine {
   private readonly riskEngine: RiskEngine;
   private readonly store: EngineStore;
   private readonly logger: EngineLogger;
+  private readonly onStatus?: (status: ExecutionStatusSnapshot) => void;
   private inFlight = false;
 
   constructor(deps: {
@@ -44,22 +56,39 @@ export class EntryEngine {
     riskEngine: RiskEngine;
     store: EngineStore;
     logger: EngineLogger;
+    onStatus?: (status: ExecutionStatusSnapshot) => void;
   }) {
     this.marketData = deps.marketData;
     this.ensembleEngine = deps.ensembleEngine;
     this.riskEngine = deps.riskEngine;
     this.store = deps.store;
     this.logger = deps.logger;
+    this.onStatus = deps.onStatus;
   }
 
-  /**
-   * Executes steps 1–12 safely. Caller supplies live Deriv client & account state.
-   */
+  private emitStatus(
+    stage: ExecutionStatusSnapshot['stage'],
+    message: string,
+    extra: Partial<Omit<ExecutionStatusSnapshot, 'stage' | 'message' | 'updatedAt'>> = {}
+  ): void {
+    this.onStatus?.({
+      stage,
+      message,
+      proposalId: extra.proposalId ?? null,
+      growthRate: extra.growthRate ?? null,
+      stake: extra.stake ?? null,
+      barrierSafetyScore: extra.barrierSafetyScore ?? null,
+      contractId: extra.contractId ?? null,
+      updatedAt: Date.now(),
+    });
+  }
+
   async attemptEntry(params: {
     client: DerivWsClient;
     symbol: string;
     accountAuthorized: boolean;
     accountIsVirtual: boolean;
+    demoVerified?: boolean;
     currency: string;
     minSymbolStake: number | null;
     growthRatesToEvaluate?: readonly GrowthRate[];
@@ -84,11 +113,14 @@ export class EntryEngine {
         symbol,
         accountAuthorized,
         accountIsVirtual,
+        demoVerified = accountIsVirtual,
         currency,
         minSymbolStake,
         growthRatesToEvaluate = ALLOWED_GROWTH_RATES,
         dryRun = false,
       } = params;
+
+      this.emitStatus('analyzing', `Analyzing market structure and 12 strategies on ${symbol}`);
 
       // 1. Retrieve market data & verify health
       const dataQuality = this.marketData.assessQuality(symbol);
@@ -109,12 +141,12 @@ export class EntryEngine {
         regime,
       });
 
-      // Pre-risk check before spamming proposal quotes
       const preRisk = this.riskEngine.checkCanOpenTrade({
         dataQuality,
         minSymbolStake,
         accountAuthorized,
         accountIsVirtual,
+        demoVerified,
       });
 
       const preliminaryEnsemble = this.ensembleEngine.evaluate({
@@ -124,9 +156,11 @@ export class EntryEngine {
       });
 
       if (!dataQuality.isHealthy) {
+        const msg = `Data unhealthy: ${dataQuality.reasons.join('; ')}`;
+        this.emitStatus('skipped', msg);
         return {
           entered: false,
-          reason: `Data unhealthy: ${dataQuality.reasons.join('; ')}`,
+          reason: msg,
           ensemble: preliminaryEnsemble,
           accumulator: null,
           openContract: null,
@@ -135,9 +169,11 @@ export class EntryEngine {
       }
 
       if (!preRisk.allowed) {
+        const msg = `Risk check blocked entry: ${preRisk.reasons.join('; ')}`;
+        this.emitStatus('skipped', msg);
         return {
           entered: false,
-          reason: `Risk check blocked entry: ${preRisk.reasons.join('; ')}`,
+          reason: msg,
           ensemble: preliminaryEnsemble,
           accumulator: null,
           openContract: null,
@@ -145,10 +181,26 @@ export class EntryEngine {
         };
       }
 
-      // 4–6. Evaluate quotes across growth rates (conservative comparison)
+      if (growthRatesToEvaluate.length === 0) {
+        const msg = `No supported ACCU growth rates reported for ${symbol}`;
+        this.emitStatus('skipped', msg);
+        return {
+          entered: false,
+          reason: msg,
+          ensemble: preliminaryEnsemble,
+          accumulator: null,
+          openContract: null,
+          trade: null,
+        };
+      }
+
+      // 4–6. Evaluate quotes across supported growth rates (conservative comparison)
       const stake = preRisk.plannedStake;
+      const availableBalance = this.riskEngine.getSnapshot().accountBalance;
       const takeProfit = Number((stake * this.riskEngine.getConfig().takeProfitPct).toFixed(2));
       const rawQuotes: AccumulatorQuote[] = [];
+
+      this.emitStatus('checking_proposals', `Requesting ACCU proposals for ${symbol} (${growthRatesToEvaluate.map((r) => `${(r * 100).toFixed(0)}%`).join(', ')})`, { stake });
 
       for (const gr of growthRatesToEvaluate) {
         try {
@@ -159,7 +211,9 @@ export class EntryEngine {
             growthRate: gr,
             takeProfit: takeProfit > 0 ? takeProfit : undefined,
           });
-          rawQuotes.push(parseAndValidateQuote(proposal, symbol, gr, stake, currency, minSymbolStake));
+          rawQuotes.push(
+            parseAndValidateQuote(proposal, symbol, gr, stake, currency, minSymbolStake, availableBalance)
+          );
         } catch (err) {
           this.logger.warn('api', `ACCU proposal failed for ${symbol} gr=${gr}: ${(err as Error).message}`);
         }
@@ -173,11 +227,11 @@ export class EntryEngine {
         targetTakeProfitPct: this.riskEngine.getConfig().takeProfitPct,
       });
 
-      // 7. Calculate final ensemble agreement score WITH actual barrier safety score
       const bestCandidate = accumulator.selectedQuote
         ? accumulator.candidates.find((c) => c.quote.proposalId === accumulator.selectedQuote!.proposalId)
         : accumulator.candidates[0];
 
+      // 7. Final ensemble score WITH actual barrier safety score
       const ensemble = this.ensembleEngine.evaluate({
         symbol,
         regime,
@@ -186,9 +240,11 @@ export class EntryEngine {
       });
 
       if (!accumulator.eligible || !accumulator.selectedQuote) {
+        const msg = accumulator.rejectionReason || 'No eligible ACCU growth-rate quote';
+        this.emitStatus('skipped', msg, { stake, barrierSafetyScore: bestCandidate?.barrierSafetyScore ?? null });
         return {
           entered: false,
-          reason: accumulator.rejectionReason || 'No eligible ACCU growth-rate quote',
+          reason: msg,
           ensemble,
           accumulator,
           openContract: null,
@@ -197,9 +253,15 @@ export class EntryEngine {
       }
 
       if (!ensemble.eligible) {
+        const msg = `Ensemble blocked entry: ${ensemble.blockedBy.join('; ')}`;
+        this.emitStatus('skipped', msg, {
+          growthRate: accumulator.selectedQuote.growthRate,
+          stake,
+          barrierSafetyScore: bestCandidate?.barrierSafetyScore ?? null,
+        });
         return {
           entered: false,
-          reason: `Ensemble blocked entry: ${ensemble.blockedBy.join('; ')}`,
+          reason: msg,
           ensemble,
           accumulator,
           openContract: null,
@@ -213,11 +275,14 @@ export class EntryEngine {
         minSymbolStake,
         accountAuthorized,
         accountIsVirtual,
+        demoVerified,
       });
       if (!finalRisk.allowed) {
+        const msg = `Final risk gate blocked entry: ${finalRisk.reasons.join('; ')}`;
+        this.emitStatus('skipped', msg);
         return {
           entered: false,
-          reason: `Final risk gate blocked entry: ${finalRisk.reasons.join('; ')}`,
+          reason: msg,
           ensemble,
           accumulator,
           openContract: null,
@@ -226,6 +291,11 @@ export class EntryEngine {
       }
 
       if (dryRun) {
+        this.emitStatus('skipped', 'Dry-run passed all checks (no order submitted)', {
+          growthRate: accumulator.selectedQuote.growthRate,
+          stake: finalRisk.plannedStake,
+          barrierSafetyScore: bestCandidate?.barrierSafetyScore ?? null,
+        });
         return {
           entered: false,
           reason: 'Dry-run mode — all entry checks passed without buying',
@@ -238,6 +308,12 @@ export class EntryEngine {
 
       // 9. Request fresh contract proposal right before buy
       const chosenGr = accumulator.selectedQuote.growthRate;
+      this.emitStatus('validating', `Revalidating fresh ACCU proposal (${(chosenGr * 100).toFixed(0)}%)`, {
+        growthRate: chosenGr,
+        stake: finalRisk.plannedStake,
+        barrierSafetyScore: bestCandidate?.barrierSafetyScore ?? null,
+      });
+
       const freshProposal = await client.requestAccumulatorProposal({
         symbol,
         amount: finalRisk.plannedStake,
@@ -253,12 +329,19 @@ export class EntryEngine {
         chosenGr,
         finalRisk.plannedStake,
         currency,
-        minSymbolStake
+        minSymbolStake,
+        this.riskEngine.getSnapshot().accountBalance
       );
       if (!freshQuote.rawValid) {
+        const msg = `Fresh proposal failed validation: ${freshQuote.validationErrors.join('; ')}`;
+        this.emitStatus('skipped', msg, {
+          proposalId: freshQuote.proposalId || null,
+          growthRate: chosenGr,
+          stake: finalRisk.plannedStake,
+        });
         return {
           entered: false,
-          reason: `Fresh proposal failed validation: ${freshQuote.validationErrors.join('; ')}`,
+          reason: msg,
           ensemble,
           accumulator,
           openContract: null,
@@ -271,10 +354,12 @@ export class EntryEngine {
         params.clientOrderId ||
         `apex-${symbol}-${chosenGr}-${Math.floor(Date.now() / 2000)}-${crypto.randomBytes(4).toString('hex')}`;
       if (!this.store.reserveClientOrderId(clientOrderId)) {
-        this.logger.warn('risk', `Duplicate order prevented for clientOrderId=${clientOrderId}`);
+        const msg = `Duplicate order prevented (${clientOrderId})`;
+        this.logger.warn('risk', msg);
+        this.emitStatus('skipped', msg);
         return {
           entered: false,
-          reason: `Duplicate order prevented (${clientOrderId})`,
+          reason: msg,
           ensemble,
           accumulator,
           openContract: null,
@@ -282,13 +367,52 @@ export class EntryEngine {
         };
       }
 
-      // 11. Execute purchase
+      // 11. Execute purchase & handle API uncertainty conservatively
+      this.emitStatus('buying', `Submitting demo ACCU buy for ${symbol} (${(chosenGr * 100).toFixed(0)}%)`, {
+        proposalId: freshQuote.proposalId,
+        growthRate: chosenGr,
+        stake: finalRisk.plannedStake,
+        barrierSafetyScore: bestCandidate?.barrierSafetyScore ?? null,
+      });
       this.logger.info('trade', `Submitting ACCU buy for ${symbol} gr=${chosenGr} stake=${finalRisk.plannedStake} ${currency}`, {
         clientOrderId,
         proposalId: freshQuote.proposalId,
         score: ensemble.score,
       });
-      const buyRes = await client.buyContract(freshQuote.proposalId, freshQuote.askPrice);
+
+      let buyRes;
+      try {
+        buyRes = await client.buyContract(freshQuote.proposalId, freshQuote.askPrice);
+      } catch (err) {
+        const apiErr = err as Error & { derivCode?: string };
+        const isDefinitiveReject = Boolean(apiErr.derivCode && KNOWN_BUY_REJECTION_CODES.has(apiErr.derivCode));
+        if (!isDefinitiveReject) {
+          // Network timeout or unknown outcome — HALT until portfolio reconciliation confirms!
+          const uncertaintyMsg = `Buy response uncertain for ${clientOrderId}: ${apiErr.message}`;
+          this.riskEngine.markExecutionUncertain(uncertaintyMsg);
+          this.emitStatus('uncertainty_halt', uncertaintyMsg, {
+            proposalId: freshQuote.proposalId,
+            growthRate: chosenGr,
+            stake: finalRisk.plannedStake,
+          });
+        } else {
+          this.emitStatus('error', `Deriv rejected buy: ${apiErr.message}`, {
+            proposalId: freshQuote.proposalId,
+            growthRate: chosenGr,
+            stake: finalRisk.plannedStake,
+          });
+        }
+        this.logger.error('api', `ACCU buy failed for ${symbol}: ${apiErr.message}`);
+        return {
+          entered: false,
+          reason: `Buy failed: ${apiErr.message}`,
+          ensemble,
+          accumulator,
+          openContract: null,
+          trade: null,
+        };
+      }
+
       const contractId = String(buyRes.contract_id);
       const now = Date.now();
 
@@ -308,15 +432,19 @@ export class EntryEngine {
         profitPct: 0,
         tickCount: 0,
         tickPassed: 0,
+        maximumTicks: freshQuote.maximumTicks,
         isValidToSell: false,
         isSold: false,
         status: 'open',
         entryTime: now,
         lastUpdateTime: now,
         sellUnavailableSince: null,
+        sellAttemptCount: 0,
+        lastSellError: null,
         emergencyMonitoring: false,
         entryEnsembleScore: ensemble.score,
         entryRegime: regime,
+        entryVolatility: accumulator.shortTermVolatility,
       };
 
       // 12. Record trade & complete decision evidence
@@ -325,7 +453,7 @@ export class EntryEngine {
         contractId,
         proposalId: freshQuote.proposalId,
         clientOrderId,
-        mode: accountIsVirtual ? 'demo' : 'live',
+        mode: 'demo',
         symbol,
         growthRate: chosenGr,
         stake: buyRes.buy_price,
@@ -364,6 +492,15 @@ export class EntryEngine {
       this.store.setOpenContract(openContract);
       this.store.upsertTrade(trade);
       this.riskEngine.setOpenContractsCount(1);
+      this.riskEngine.setAccountBalance(buyRes.balance_after, currency);
+
+      this.emitStatus('monitoring', `Opened demo ACCU contract #${contractId}`, {
+        proposalId: freshQuote.proposalId,
+        growthRate: chosenGr,
+        stake: buyRes.buy_price,
+        barrierSafetyScore: bestCandidate?.barrierSafetyScore ?? null,
+        contractId,
+      });
 
       return {
         entered: true,

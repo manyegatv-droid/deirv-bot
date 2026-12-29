@@ -14,8 +14,10 @@ export interface EntryRiskCheckResult {
 }
 
 /**
- * Conservative, non-bypassable risk engine.
+ * Conservative, non-bypassable, DEMO-ONLY risk engine.
+ * - Real-money trading is permanently disabled in this build.
  * - Zero martingale, grid recovery, loss chasing, or stake multiplication.
+ * - Halts on API execution uncertainty until reconciliation completes.
  * - Never treats planned stake % as a guaranteed max loss if early selling fails.
  */
 export class RiskEngine {
@@ -23,8 +25,9 @@ export class RiskEngine {
   private readonly logger: EngineLogger;
   private readonly store: EngineStore | null;
 
-  private tradingMode: TradingMode;
-  private liveAuthorized: boolean;
+  private readonly tradingMode: TradingMode = 'demo';
+  private readonly liveAuthorized = false;
+  private demoVerified = false;
   private accountBalance: number;
   private currency: string;
   private openContractsCount = 0;
@@ -38,6 +41,8 @@ export class RiskEngine {
   private consecutiveLosses = 0;
   private emergencyShutdown = false;
   private shutdownReason: string | null = null;
+  private executionUncertain = false;
+  private uncertaintyReason: string | null = null;
 
   constructor(options: {
     config: RiskConfig;
@@ -52,8 +57,6 @@ export class RiskEngine {
     this.config = { ...options.config };
     this.logger = options.logger;
     this.store = options.store ?? null;
-    this.tradingMode = options.tradingMode ?? 'demo';
-    this.liveAuthorized = Boolean(options.liveAuthorized);
     this.accountBalance = options.initialBalance ?? 0;
     this.currency = options.currency ?? 'USD';
 
@@ -74,11 +77,40 @@ export class RiskEngine {
       this.consecutiveLosses = saved.consecutiveLosses;
       this.emergencyShutdown = saved.emergencyShutdown;
       this.shutdownReason = saved.shutdownReason;
+      this.executionUncertain = Boolean(saved.executionUncertain);
+      this.uncertaintyReason = saved.uncertaintyReason ?? null;
     }
   }
 
   getConfig(): RiskConfig {
     return { ...this.config };
+  }
+
+  setDemoVerified(verified: boolean): void {
+    this.demoVerified = verified;
+  }
+
+  isDemoVerified(): boolean {
+    return this.demoVerified;
+  }
+
+  isExecutionUncertain(): boolean {
+    return this.executionUncertain;
+  }
+
+  markExecutionUncertain(reason: string): void {
+    this.executionUncertain = true;
+    this.uncertaintyReason = reason;
+    this.logger.error('risk', `EXECUTION UNCERTAINTY HALT: ${reason}`);
+    this.persist();
+  }
+
+  clearExecutionUncertainty(): void {
+    if (!this.executionUncertain) return;
+    this.executionUncertain = false;
+    this.uncertaintyReason = null;
+    this.logger.info('risk', 'Execution uncertainty cleared after verified Deriv reconciliation');
+    this.persist();
   }
 
   setAccountBalance(balance: number, currency = this.currency, now = new Date()): void {
@@ -99,23 +131,14 @@ export class RiskEngine {
     this.openContractsCount = Math.max(0, Math.floor(count));
   }
 
-  authorizeLiveTrading(authorized: boolean, confirmText?: string): { ok: boolean; message: string } {
-    if (!authorized) {
-      this.liveAuthorized = false;
-      this.tradingMode = 'demo';
-      this.logger.info('risk', 'Live trading authorization revoked; reverted to demo mode');
-      return { ok: true, message: 'Reverted to demo mode' };
-    }
-    if (confirmText !== 'I_AUTHORIZE_LIVE_TRADING') {
-      return {
-        ok: false,
-        message: 'Explicit confirmation phrase required to authorize live trading',
-      };
-    }
-    this.liveAuthorized = true;
-    this.tradingMode = 'live';
-    this.logger.warn('risk', 'LIVE trading explicitly authorized by operator');
-    return { ok: true, message: 'Live trading authorized' };
+  /**
+   * Real-money live trading is permanently disabled in this demo-hardened build.
+   */
+  authorizeLiveTrading(_authorized: boolean, _confirmText?: string): { ok: boolean; message: string } {
+    return {
+      ok: false,
+      message: 'Live real-money trading is permanently disabled. APEX is locked to verified Deriv DEMO accounts only.',
+    };
   }
 
   triggerEmergencyShutdown(reason: string): void {
@@ -126,6 +149,12 @@ export class RiskEngine {
   }
 
   manualRestart(): { ok: boolean; message: string } {
+    if (this.executionUncertain) {
+      return {
+        ok: false,
+        message: `Cannot restart: API execution uncertainty active (${this.uncertaintyReason || 'reconcile first'}). Run account reconciliation first.`,
+      };
+    }
     const dailyLimit = this.dailyStartingBalance * this.config.dailyLossLimitPct;
     const weeklyLimit = this.weeklyStartingBalance * this.config.weeklyLossLimitPct;
     if (this.dailyStartingBalance > 0 && this.dailyPnl <= -dailyLimit) {
@@ -166,7 +195,6 @@ export class RiskEngine {
       this.consecutiveLosses = 0;
     }
 
-    // Check daily loss limit (1% default)
     const dailyLimit = this.dailyStartingBalance * this.config.dailyLossLimitPct;
     if (this.dailyStartingBalance > 0 && this.dailyPnl <= -dailyLimit) {
       this.triggerEmergencyShutdown(
@@ -174,7 +202,6 @@ export class RiskEngine {
       );
     }
 
-    // Check weekly loss limit (3% default)
     const weeklyLimit = this.weeklyStartingBalance * this.config.weeklyLossLimitPct;
     if (this.weeklyStartingBalance > 0 && this.weeklyPnl <= -weeklyLimit) {
       this.triggerEmergencyShutdown(
@@ -188,11 +215,13 @@ export class RiskEngine {
   /**
    * Computes strictly conservative stake size (0.25% of balance by default).
    * Never increases stake after a loss (zero martingale / recovery staking).
+   * Never exceeds available account balance.
    */
   computePlannedStake(): number {
     if (this.accountBalance <= 0) return 0;
     const raw = this.accountBalance * this.config.stakeTargetPct;
-    return Math.floor(raw * 100) / 100;
+    const floored = Math.floor(raw * 100) / 100;
+    return Math.min(floored, Math.floor(this.accountBalance * 100) / 100);
   }
 
   checkCanOpenTrade(params: {
@@ -200,23 +229,33 @@ export class RiskEngine {
     minSymbolStake: number | null;
     accountAuthorized: boolean;
     accountIsVirtual: boolean;
+    demoVerified?: boolean;
     now?: Date;
   }): EntryRiskCheckResult {
     this.rollPeriodsIfNeeded(params.now ?? new Date());
     const reasons: string[] = [];
     const plannedStake = this.computePlannedStake();
+    const isDemoVerified = params.demoVerified ?? this.demoVerified;
 
     if (this.emergencyShutdown) {
       reasons.push(`Emergency shutdown active: ${this.shutdownReason || 'Operator halt'}`);
+    }
+
+    if (this.executionUncertain) {
+      reasons.push(`API execution uncertainty halt: ${this.uncertaintyReason || 'Reconciliation required'}`);
     }
 
     if (!params.accountAuthorized) {
       reasons.push('Deriv account is not authorized for trading');
     }
 
-    // Hard demo/live safety lock
-    if (!params.accountIsVirtual && (!this.liveAuthorized || this.tradingMode !== 'live')) {
-      reasons.push('Real-money account detected while system is locked to demo mode');
+    // Permanent DEMO-only hard lock
+    if (!params.accountIsVirtual) {
+      reasons.push('Real-money account rejected: APEX is permanently locked to Deriv DEMO accounts only');
+    }
+
+    if (!isDemoVerified) {
+      reasons.push('Explicit DEMO account verification required before opening trades');
     }
 
     if (!params.dataQuality.isHealthy) {
@@ -253,6 +292,10 @@ export class RiskEngine {
       reasons.push('Account balance insufficient to compute a valid risk-budgeted stake');
     }
 
+    if (plannedStake > this.accountBalance) {
+      reasons.push('Computed stake exceeds available account balance');
+    }
+
     if (params.minSymbolStake !== null && plannedStake < params.minSymbolStake) {
       reasons.push(
         `Minimum symbol stake (${params.minSymbolStake} ${this.currency}) exceeds permitted risk budget (${plannedStake.toFixed(2)} ${this.currency} = ${(this.config.stakeTargetPct * 100).toFixed(2)}%)`
@@ -270,6 +313,12 @@ export class RiskEngine {
     const activeBlocks: string[] = [];
     if (this.emergencyShutdown) {
       activeBlocks.push(this.shutdownReason || 'Emergency shutdown active');
+    }
+    if (this.executionUncertain) {
+      activeBlocks.push(`Execution uncertainty: ${this.uncertaintyReason || 'Reconcile required'}`);
+    }
+    if (!this.demoVerified) {
+      activeBlocks.push('DEMO account verification pending');
     }
     if (this.openContractsCount >= this.config.maxOpenContracts) {
       activeBlocks.push(`Open contract limit (${this.openContractsCount}/${this.config.maxOpenContracts})`);
@@ -297,6 +346,9 @@ export class RiskEngine {
       tradingAllowed: activeBlocks.length === 0,
       emergencyShutdown: this.emergencyShutdown,
       shutdownReason: this.shutdownReason,
+      executionUncertain: this.executionUncertain,
+      uncertaintyReason: this.uncertaintyReason,
+      demoVerified: this.demoVerified,
       tradingMode: this.tradingMode,
       liveAuthorized: this.liveAuthorized,
       openContractsCount: this.openContractsCount,
@@ -348,6 +400,8 @@ export class RiskEngine {
       consecutiveLosses: this.consecutiveLosses,
       emergencyShutdown: this.emergencyShutdown,
       shutdownReason: this.shutdownReason,
+      executionUncertain: this.executionUncertain,
+      uncertaintyReason: this.uncertaintyReason,
     };
     this.store.setRiskState(state);
   }

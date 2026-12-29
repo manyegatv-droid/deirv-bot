@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import type { GrowthRate } from '../shared/types';
+import { ALLOWED_GROWTH_RATES } from './config';
 import type { EngineLogger } from './logger';
 
 export interface DerivResponse {
@@ -73,6 +74,7 @@ export interface DerivOpenContractData {
   profit_percentage?: number;
   tick_count?: number;
   tick_passed?: number;
+  maximum_ticks?: number;
   is_valid_to_sell?: number;
   is_sold?: number;
   status?: 'open' | 'won' | 'lost' | 'sold';
@@ -88,10 +90,15 @@ export interface DerivSellData {
 }
 
 export interface DerivClientEvents {
-  onStatus?: (status: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error', error: string | null, attempts: number) => void;
+  onStatus?: (
+    status: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error',
+    error: string | null,
+    attempts: number
+  ) => void;
   onTick?: (tick: DerivTickMessage) => void;
   onOpenContract?: (contract: DerivOpenContractData) => void;
   onBalance?: (balance: number, currency: string) => void;
+  onHeartbeat?: (timestamp: number) => void;
   onReconnected?: () => void;
 }
 
@@ -102,8 +109,15 @@ interface PendingRequest {
   msgType: string;
 }
 
+/**
+ * Hardened official Deriv WebSocket v3 client.
+ * - Supports isolated public market-data and authenticated execution connections.
+ * - Heartbeat watchdog detects silent dead sockets and reconnects with backoff.
+ * - Never logs API tokens or credentials.
+ */
 export class DerivWsClient {
   private ws: WebSocket | null = null;
+  private readonly label: string;
   private readonly wsUrl: string;
   private readonly appId: string;
   private readonly logger: EngineLogger;
@@ -115,21 +129,41 @@ export class DerivWsClient {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private readonly requestTimeoutMs: number;
-  private readonly activeSubscriptions = new Map<string, string>(); // key -> subscription id
+  private readonly pingIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly activeSubscriptions = new Map<string, string>();
   private hasConnectedOnce = false;
+  private lastMessageAt: number | null = null;
 
   constructor(options: {
+    label?: string;
     wsUrl: string;
     appId: string;
     logger: EngineLogger;
     events?: DerivClientEvents;
     requestTimeoutMs?: number;
+    pingIntervalMs?: number;
+    heartbeatTimeoutMs?: number;
   }) {
+    if (!/^[0-9]{1,12}$/.test(options.appId.trim())) {
+      throw new Error(`Invalid numeric Deriv app_id: ${options.appId}`);
+    }
+    this.label = options.label ?? 'deriv';
     this.wsUrl = options.wsUrl;
-    this.appId = options.appId;
+    this.appId = options.appId.trim();
     this.logger = options.logger;
     this.events = options.events ?? {};
     this.requestTimeoutMs = options.requestTimeoutMs ?? 12000;
+    this.pingIntervalMs = options.pingIntervalMs ?? 20000;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 55000;
+  }
+
+  getAppId(): string {
+    return this.appId;
+  }
+
+  getLastHeartbeatAt(): number | null {
+    return this.lastMessageAt;
   }
 
   getFullUrl(): string {
@@ -149,7 +183,11 @@ export class DerivWsClient {
       return;
     }
 
-    this.events.onStatus?.(this.hasConnectedOnce ? 'reconnecting' : 'connecting', null, this.reconnectAttempts);
+    this.events.onStatus?.(
+      this.hasConnectedOnce ? 'reconnecting' : 'connecting',
+      null,
+      this.reconnectAttempts
+    );
 
     await new Promise<void>((resolve, reject) => {
       const url = this.getFullUrl();
@@ -162,7 +200,7 @@ export class DerivWsClient {
         if (!settled) {
           settled = true;
           ws.terminate();
-          const err = new Error('Deriv WebSocket connection timeout');
+          const err = new Error(`[${this.label}] Deriv WebSocket connection timeout`);
           this.events.onStatus?.('error', err.message, this.reconnectAttempts);
           reject(err);
         }
@@ -174,9 +212,11 @@ export class DerivWsClient {
         const wasReconnect = this.hasConnectedOnce;
         this.hasConnectedOnce = true;
         this.reconnectAttempts = 0;
+        this.lastMessageAt = Date.now();
+        this.events.onHeartbeat?.(this.lastMessageAt);
         this.startPing();
         this.events.onStatus?.('connected', null, 0);
-        this.logger.info('api', `Connected to Deriv WebSocket (${this.wsUrl})`);
+        this.logger.info('api', `[${this.label}] Connected to Deriv WebSocket (${this.wsUrl})`);
         if (!settled) {
           settled = true;
           resolve();
@@ -188,13 +228,15 @@ export class DerivWsClient {
 
       ws.on('message', (raw: WebSocket.RawData) => {
         if (this.ws !== ws) return;
+        this.lastMessageAt = Date.now();
+        this.events.onHeartbeat?.(this.lastMessageAt);
         this.handleMessage(raw.toString('utf8'));
       });
 
       ws.on('error', (err: Error) => {
         if (this.ws !== ws) return;
         clearTimeout(connectTimeout);
-        this.logger.error('api', `Deriv WebSocket error: ${err.message}`);
+        this.logger.error('api', `[${this.label}] Deriv WebSocket error: ${err.message}`);
         this.events.onStatus?.('error', err.message, this.reconnectAttempts);
         if (!settled) {
           settled = true;
@@ -207,16 +249,16 @@ export class DerivWsClient {
         if (this.ws !== ws) {
           if (!settled) {
             settled = true;
-            reject(new Error(`Deriv WebSocket closed before open (code ${code})`));
+            reject(new Error(`[${this.label}] Deriv WebSocket closed before open (code ${code})`));
           }
           return;
         }
         this.stopPing();
         this.activeSubscriptions.clear();
-        this.rejectAllPending(new Error(`Deriv WebSocket closed (code ${code})`));
+        this.rejectAllPending(new Error(`[${this.label}] Deriv WebSocket closed (code ${code})`));
         if (!settled) {
           settled = true;
-          reject(new Error(`Deriv WebSocket closed before open (code ${code})`));
+          reject(new Error(`[${this.label}] Deriv WebSocket closed before open (code ${code})`));
         }
         if (this.shouldReconnect) {
           this.scheduleReconnect();
@@ -241,7 +283,7 @@ export class DerivWsClient {
         oldWs.terminate();
       }
     }
-    this.rejectAllPending(new Error('Client disconnected'));
+    this.rejectAllPending(new Error(`[${this.label}] Client disconnected`));
     this.events.onStatus?.('disconnected', null, 0);
   }
 
@@ -249,11 +291,18 @@ export class DerivWsClient {
     this.clearReconnectTimer();
     this.reconnectAttempts += 1;
     const delayMs = Math.min(30000, 1000 * Math.pow(2, Math.min(this.reconnectAttempts - 1, 5)));
-    this.events.onStatus?.('reconnecting', `Reconnecting in ${Math.round(delayMs / 1000)}s`, this.reconnectAttempts);
-    this.logger.warn('api', `Scheduling Deriv WS reconnect attempt #${this.reconnectAttempts} in ${delayMs}ms`);
+    this.events.onStatus?.(
+      'reconnecting',
+      `Reconnecting in ${Math.round(delayMs / 1000)}s`,
+      this.reconnectAttempts
+    );
+    this.logger.warn(
+      'api',
+      `[${this.label}] Scheduling Deriv WS reconnect attempt #${this.reconnectAttempts} in ${delayMs}ms`
+    );
     this.reconnectTimer = setTimeout(() => {
       this.connect().catch(() => {
-        // Error handler schedules next attempt
+        // Error/close handlers schedule next attempt
       });
     }, delayMs);
   }
@@ -268,12 +317,23 @@ export class DerivWsClient {
   private startPing(): void {
     this.stopPing();
     this.pingTimer = setInterval(() => {
-      if (this.isOpen()) {
-        this.send({ ping: 1 }).catch(() => {
-          // Ping error handled by close/error handlers
-        });
+      if (!this.isOpen()) return;
+      if (this.lastMessageAt && Date.now() - this.lastMessageAt > this.heartbeatTimeoutMs) {
+        this.logger.warn(
+          'api',
+          `[${this.label}] Heartbeat timeout (${Date.now() - this.lastMessageAt}ms silence) — recycling socket`
+        );
+        try {
+          this.ws?.terminate();
+        } catch {
+          // Close listener handles reconnect
+        }
+        return;
       }
-    }, 30000);
+      this.send({ ping: 1 }).catch(() => {
+        // Ping error handled by timeout/close handlers
+      });
+    }, this.pingIntervalMs);
   }
 
   private stopPing(): void {
@@ -296,24 +356,29 @@ export class DerivWsClient {
     try {
       msg = JSON.parse(raw) as DerivResponse;
     } catch {
-      this.logger.error('api', 'Received malformed JSON from Deriv WebSocket');
+      this.logger.error('api', `[${this.label}] Received malformed JSON from Deriv WebSocket`);
       return;
     }
 
     const reqId = typeof msg.req_id === 'number' ? msg.req_id : undefined;
 
-    // Track subscription IDs for safe cleanup
     const sub = msg.subscription as { id?: string } | undefined;
     if (sub?.id && msg.msg_type === 'tick' && msg.tick && typeof msg.tick === 'object') {
       const symbol = String((msg.tick as { symbol?: string }).symbol ?? '');
       if (symbol) this.activeSubscriptions.set(`tick:${symbol}`, sub.id);
     }
-    if (sub?.id && msg.msg_type === 'proposal_open_contract' && msg.proposal_open_contract && typeof msg.proposal_open_contract === 'object') {
-      const cid = String((msg.proposal_open_contract as { contract_id?: string | number }).contract_id ?? '');
+    if (
+      sub?.id &&
+      msg.msg_type === 'proposal_open_contract' &&
+      msg.proposal_open_contract &&
+      typeof msg.proposal_open_contract === 'object'
+    ) {
+      const cid = String(
+        (msg.proposal_open_contract as { contract_id?: string | number }).contract_id ?? ''
+      );
       if (cid) this.activeSubscriptions.set(`poc:${cid}`, sub.id);
     }
 
-    // Emit streaming events
     if (msg.msg_type === 'tick' && msg.tick && typeof msg.tick === 'object') {
       const t = msg.tick as Partial<DerivTickMessage>;
       if (t.symbol && Number.isFinite(Number(t.epoch)) && Number.isFinite(Number(t.quote))) {
@@ -324,7 +389,11 @@ export class DerivWsClient {
           pip_size: t.pip_size !== undefined ? Number(t.pip_size) : undefined,
         });
       }
-    } else if (msg.msg_type === 'proposal_open_contract' && msg.proposal_open_contract && typeof msg.proposal_open_contract === 'object') {
+    } else if (
+      msg.msg_type === 'proposal_open_contract' &&
+      msg.proposal_open_contract &&
+      typeof msg.proposal_open_contract === 'object'
+    ) {
       this.events.onOpenContract?.(msg.proposal_open_contract as DerivOpenContractData);
     } else if (msg.msg_type === 'balance' && msg.balance && typeof msg.balance === 'object') {
       const b = msg.balance as { balance?: number; currency?: string };
@@ -338,7 +407,11 @@ export class DerivWsClient {
       clearTimeout(pending.timer);
       this.pending.delete(reqId);
       if (msg.error) {
-        pending.reject(new Error(`Deriv API error [${msg.error.code}]: ${msg.error.message}`));
+        const apiErr = new Error(
+          `Deriv API error [${msg.error.code}]: ${msg.error.message}`
+        ) as Error & { derivCode?: string };
+        apiErr.derivCode = msg.error.code;
+        pending.reject(apiErr);
       } else {
         pending.resolve(msg);
       }
@@ -347,7 +420,7 @@ export class DerivWsClient {
 
   async send(payload: Record<string, unknown>): Promise<DerivResponse> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error('Deriv WebSocket is not connected');
+      throw new Error(`[${this.label}] Deriv WebSocket is not connected`);
     }
     const reqId = this.reqSeq++;
     const fullPayload = { ...payload, req_id: reqId };
@@ -355,7 +428,7 @@ export class DerivWsClient {
     return new Promise<DerivResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(reqId);
-        reject(new Error(`Deriv API request timeout (req_id=${reqId})`));
+        reject(new Error(`[${this.label}] Deriv API request timeout (req_id=${reqId})`));
       }, this.requestTimeoutMs);
 
       this.pending.set(reqId, {
@@ -376,6 +449,7 @@ export class DerivWsClient {
   }
 
   async authorize(token: string): Promise<DerivAuthorizeData> {
+    this.logger.registerSecret(token);
     const res = await this.send({ authorize: token });
     const data = res.authorize as DerivAuthorizeData | undefined;
     if (!data || typeof data.loginid !== 'string' || !Number.isFinite(Number(data.balance))) {
@@ -386,6 +460,15 @@ export class DerivWsClient {
       balance: Number(data.balance),
       is_virtual: Number(data.is_virtual),
     };
+  }
+
+  async getBalance(): Promise<{ balance: number; currency: string }> {
+    const res = await this.send({ balance: 1 });
+    const b = res.balance as { balance?: number; currency?: string } | undefined;
+    if (!b || !Number.isFinite(Number(b.balance)) || typeof b.currency !== 'string') {
+      throw new Error('Invalid balance response from Deriv API');
+    }
+    return { balance: Number(b.balance), currency: b.currency };
   }
 
   async subscribeBalance(): Promise<void> {
@@ -428,6 +511,7 @@ export class DerivWsClient {
     hasAccumulator: boolean;
     minStake: number | null;
     maxStake: number | null;
+    supportedGrowthRates: GrowthRate[];
   }> {
     const res = await this.send({ contracts_for: symbol });
     const container = res.contracts_for as { available?: Array<Record<string, unknown>> } | undefined;
@@ -436,7 +520,7 @@ export class DerivWsClient {
       (c) => String(c.contract_type || '').toUpperCase() === 'ACCU'
     );
     if (accu.length === 0) {
-      return { hasAccumulator: false, minStake: null, maxStake: null };
+      return { hasAccumulator: false, minStake: null, maxStake: null, supportedGrowthRates: [] };
     }
     const minStakes = accu
       .map((c) => Number(c.min_contract_stake ?? c.min_stake))
@@ -444,10 +528,30 @@ export class DerivWsClient {
     const maxStakes = accu
       .map((c) => Number(c.max_contract_stake ?? c.max_stake))
       .filter((n) => Number.isFinite(n) && n > 0);
+
+    // Derive supported growth rates if returned by Deriv API
+    const foundRates = new Set<GrowthRate>();
+    for (const c of accu) {
+      const list = c.growth_rate;
+      if (Array.isArray(list)) {
+        for (const r of list) {
+          const num = Number(r);
+          if ((ALLOWED_GROWTH_RATES as readonly number[]).includes(num)) {
+            foundRates.add(num as GrowthRate);
+          }
+        }
+      }
+    }
+    const supportedGrowthRates =
+      foundRates.size > 0
+        ? [...foundRates].sort((a, b) => a - b)
+        : [...ALLOWED_GROWTH_RATES];
+
     return {
       hasAccumulator: true,
       minStake: minStakes.length > 0 ? Math.min(...minStakes) : null,
       maxStake: maxStakes.length > 0 ? Math.max(...maxStakes) : null,
+      supportedGrowthRates,
     };
   }
 
@@ -538,7 +642,15 @@ export class DerivWsClient {
     };
   }
 
-  async getPortfolio(): Promise<Array<{ contract_id: string | number; symbol: string; contract_type: string; buy_price: number; currency: string }>> {
+  async getPortfolio(): Promise<
+    Array<{
+      contract_id: string | number;
+      symbol: string;
+      contract_type: string;
+      buy_price: number;
+      currency: string;
+    }>
+  > {
     const res = await this.send({ portfolio: 1 });
     const portfolio = res.portfolio as { contracts?: Array<Record<string, unknown>> } | undefined;
     const contracts = Array.isArray(portfolio?.contracts) ? portfolio!.contracts : [];

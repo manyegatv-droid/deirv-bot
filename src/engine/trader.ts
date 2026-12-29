@@ -1,12 +1,15 @@
 import type {
   AccumulatorEvaluation,
+  DemoVerificationStatus,
   EarlySaleDecision,
   EngineSnapshot,
   EnsembleDecision,
+  ExecutionStatusSnapshot,
+  GrowthRate,
   OpenContractState,
   Tick,
 } from '../shared/types';
-import { loadEngineConfig, type EngineEnvConfig } from './config';
+import { ALLOWED_GROWTH_RATES, loadEngineConfig, type EngineEnvConfig } from './config';
 import { DerivWsClient, type DerivOpenContractData } from './derivClient';
 import { evaluateEarlySale } from './earlySale';
 import { EnsembleEngine } from './ensemble';
@@ -25,38 +28,79 @@ export class ApexTradingOrchestrator {
   readonly ensembleEngine: EnsembleEngine;
   readonly riskEngine: RiskEngine;
   readonly entryEngine: EntryEngine;
-  readonly client: DerivWsClient;
+
+  /** Public market-data WebSocket client (NO token ever sent on this socket). */
+  readonly publicClient: DerivWsClient;
+  /** Separate authenticated WebSocket client (backend-only DERIV_API_TOKEN). */
+  readonly authClient: DerivWsClient;
 
   private running = false;
   private automationEnabled = false;
   private currentSymbol: string;
   private minSymbolStake: number | null = null;
+  private supportedGrowthRates: GrowthRate[] = [...ALLOWED_GROWTH_RATES];
 
-  private connectionStatus: EngineSnapshot['connection']['status'] = 'disconnected';
-  private reconnectAttempts = 0;
-  private lastConnectionError: string | null = null;
+  private publicStatus: EngineSnapshot['connection']['status'] = 'disconnected';
+  private publicReconnectAttempts = 0;
+  private publicLastError: string | null = null;
+  private publicLastHeartbeatAt: number | null = null;
+
+  private authStatus: EngineSnapshot['account']['authConnectionStatus'] = 'disconnected';
+  private authLastError: string | null = null;
+  private authLastHeartbeatAt: number | null = null;
 
   private accountAuthorized = false;
-  private accountIsVirtual = true;
+  private accountIsVirtual = false;
   private accountLoginId: string | null = null;
   private accountBalance = 0;
   private accountCurrency = 'USD';
+  private demoVerificationStatus: DemoVerificationStatus = 'no_token';
+  private demoVerifiedAt: number | null = null;
+  private demoVerificationNote: string | null = null;
 
   private lastEnsemble: EnsembleDecision | null = null;
   private lastAccumulator: AccumulatorEvaluation | null = null;
   private lastEarlySale: EarlySaleDecision | null = null;
+  private executionStatus: ExecutionStatusSnapshot = {
+    stage: 'idle',
+    message: 'Engine initialized — awaiting live feed and verified demo account',
+    proposalId: null,
+    growthRate: null,
+    stake: null,
+    barrierSafetyScore: null,
+    contractId: null,
+    updatedAt: Date.now(),
+  };
+
   private openContract: OpenContractState | null = null;
   private sellInFlight = false;
+  private lastSellAttemptAt = 0;
   private evalTimer: NodeJS.Timeout | null = null;
+  private authRejectedLive = false;
 
   private readonly snapshotListeners = new Set<(snap: EngineSnapshot) => void>();
 
   constructor(configOverride?: Partial<EngineEnvConfig>) {
     const base = loadEngineConfig();
-    this.config = { ...base, ...configOverride };
+    this.config = {
+      ...base,
+      ...configOverride,
+      // Enforce permanent demo-only lock even if overrides are supplied
+      tradingMode: 'demo',
+      allowLiveTrading: false,
+    };
     this.currentSymbol = this.config.defaultSymbol;
 
     this.logger = new EngineLogger(this.config.dataDir);
+    if (this.config.derivApiToken) {
+      this.logger.registerSecret(this.config.derivApiToken);
+      this.demoVerificationStatus = 'unverified';
+      this.demoVerificationNote = 'DERIV_API_TOKEN present — awaiting demo account verification';
+    } else {
+      this.demoVerificationStatus = 'no_token';
+      this.demoVerificationNote = 'Set DERIV_API_TOKEN on backend to verify a Deriv DEMO account';
+    }
+
     this.store = new EngineStore(this.config.dataDir);
     this.marketData = new MarketDataEngine(600, this.config.risk.maxTickStaleMs);
     this.ensembleEngine = new EnsembleEngine(
@@ -67,8 +111,8 @@ export class ApexTradingOrchestrator {
       config: this.config.risk,
       logger: this.logger,
       store: this.store,
-      tradingMode: this.config.tradingMode,
-      liveAuthorized: this.config.tradingMode === 'live' && this.config.allowLiveTrading,
+      tradingMode: 'demo',
+      liveAuthorized: false,
       initialBalance: 0,
       currency: 'USD',
     });
@@ -78,25 +122,68 @@ export class ApexTradingOrchestrator {
       riskEngine: this.riskEngine,
       store: this.store,
       logger: this.logger,
+      onStatus: (status) => {
+        this.executionStatus = status;
+      },
     });
 
     // Restore persisted open contract so restarts never forget active positions
     this.openContract = this.store.getState().openContract;
     this.riskEngine.setOpenContractsCount(this.openContract && !this.openContract.isSold ? 1 : 0);
 
-    this.client = new DerivWsClient({
+    // 1. Public tick WebSocket (zero auth credentials ever transmitted)
+    this.publicClient = new DerivWsClient({
+      label: 'public-feed',
       wsUrl: this.config.derivWsUrl,
       appId: this.config.derivAppId,
       logger: this.logger,
       events: {
         onStatus: (status, err, attempts) => {
-          this.connectionStatus = status;
-          this.lastConnectionError = err;
-          this.reconnectAttempts = attempts;
+          this.publicStatus = status;
+          this.publicLastError = err;
+          this.publicReconnectAttempts = attempts;
           this.marketData.setConnected(status === 'connected');
+          if (status !== 'connected' && this.automationEnabled) {
+            this.logger.warn('risk', `Public feed status changed to ${status} — pausing automated entries`);
+          }
           this.broadcast();
         },
+        onHeartbeat: (ts) => {
+          this.publicLastHeartbeatAt = ts;
+        },
         onTick: (tick) => this.handleIncomingTick(tick),
+        onReconnected: () => {
+          this.logger.info('system', 'Public feed reconnected — refreshing tick history & subscription');
+          this.bootstrapSymbolData(this.currentSymbol).catch((err) => {
+            this.logger.error('api', `Public feed resync failed: ${(err as Error).message}`);
+          });
+        },
+      },
+    });
+
+    // 2. Separate authenticated WebSocket (demo execution, portfolio, open contract stream)
+    this.authClient = new DerivWsClient({
+      label: 'demo-auth',
+      wsUrl: this.config.derivWsUrl,
+      appId: this.config.derivAppId,
+      logger: this.logger,
+      events: {
+        onStatus: (status, err) => {
+          this.authStatus = status;
+          this.authLastError = err;
+          if (status !== 'connected') {
+            this.accountAuthorized = false;
+            this.riskEngine.setDemoVerified(false);
+            if (this.demoVerificationStatus === 'verified_demo') {
+              this.demoVerificationStatus = 'unverified';
+              this.demoVerificationNote = 'Authenticated connection dropped — re-verification pending on reconnect';
+            }
+          }
+          this.broadcast();
+        },
+        onHeartbeat: (ts) => {
+          this.authLastHeartbeatAt = ts;
+        },
         onOpenContract: (data) => this.handleOpenContractUpdate(data),
         onBalance: (balance, currency) => {
           this.accountBalance = balance;
@@ -105,10 +192,12 @@ export class ApexTradingOrchestrator {
           this.broadcast();
         },
         onReconnected: () => {
-          this.logger.info('system', 'Deriv WS reconnected — running safe state reconciliation');
-          this.reconcileAfterConnect().catch((err) => {
-            this.logger.error('system', `Reconciliation failed: ${(err as Error).message}`);
-          });
+          if (this.config.derivApiToken && !this.authRejectedLive) {
+            this.logger.info('system', 'Authenticated Deriv socket reconnected — re-verifying demo account & reconciling');
+            this.verifyDemoAccountAndReconcile().catch((err) => {
+              this.logger.error('system', `Auth reconnect reconciliation failed: ${(err as Error).message}`);
+            });
+          }
         },
       },
     });
@@ -122,13 +211,31 @@ export class ApexTradingOrchestrator {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
-    this.logger.info('system', `Starting APEX Engine (Phase 1) in ${this.config.tradingMode.toUpperCase()} mode`);
+    this.logger.info(
+      'system',
+      `Starting APEX Engine (DEMO-ONLY hard lock, app_id=${this.config.derivAppId}, symbol=${this.currentSymbol})`
+    );
 
+    // Connect public feed independently of token auth
     try {
-      await this.client.connect();
-      await this.reconcileAfterConnect();
+      await this.publicClient.connect();
+      await this.bootstrapSymbolData(this.currentSymbol);
     } catch (err) {
-      this.logger.error('api', `Initial Deriv connection failed (will keep retrying): ${(err as Error).message}`);
+      this.logger.error('api', `Initial public feed connection failed (retrying): ${(err as Error).message}`);
+    }
+
+    // Connect separate authenticated demo channel only when backend token is configured
+    if (this.config.derivApiToken) {
+      try {
+        await this.authClient.connect();
+        await this.verifyDemoAccountAndReconcile();
+      } catch (err) {
+        this.demoVerificationStatus = 'failed';
+        this.demoVerificationNote = `Auth connection failed: ${(err as Error).message}`;
+        this.logger.error('api', `Initial authenticated connection failed (retrying): ${(err as Error).message}`);
+      }
+    } else {
+      this.logger.info('api', 'No DERIV_API_TOKEN configured — public feed active; automated demo execution locked');
     }
 
     // Periodic strategy evaluation & safe automated loop (every 2 seconds)
@@ -148,42 +255,202 @@ export class ApexTradingOrchestrator {
       clearInterval(this.evalTimer);
       this.evalTimer = null;
     }
-    this.client.disconnect();
+    this.publicClient.disconnect();
+    this.authClient.disconnect();
     this.logger.info('system', 'APEX Engine stopped');
     this.broadcast();
   }
 
-  setAutomationEnabled(enabled: boolean): { ok: boolean; message: string } {
-    if (enabled) {
-      const snap = this.riskEngine.getSnapshot(this.minSymbolStake, this.marketData.assessQuality(this.currentSymbol));
-      if (snap.emergencyShutdown) {
-        return {
-          ok: false,
-          message: `Cannot enable automation while emergency shutdown is active: ${snap.shutdownReason || 'Operator halt'}`,
-        };
+  /**
+   * Explicitly connects/authorizes and verifies the backend DERIV_API_TOKEN belongs
+   * to a virtual DEMO account before allowing automated trading.
+   */
+  async verifyDemoAccountAndReconcile(): Promise<{ ok: boolean; message: string; status: DemoVerificationStatus }> {
+    if (!this.config.derivApiToken) {
+      this.demoVerificationStatus = 'no_token';
+      this.demoVerificationNote = 'No DERIV_API_TOKEN configured in backend environment variables';
+      this.riskEngine.setDemoVerified(false);
+      this.broadcast();
+      return { ok: false, message: this.demoVerificationNote, status: this.demoVerificationStatus };
+    }
+
+    this.demoVerificationStatus = 'verifying';
+    this.demoVerificationNote = 'Verifying Deriv account identity via backend token...';
+    this.broadcast();
+
+    try {
+      if (!this.authClient.isOpen()) {
+        await this.authClient.connect();
       }
-      if (!this.accountAuthorized) {
-        this.logger.warn('risk', 'Automation enabled in monitor-only mode (no Deriv API token configured)');
-        this.automationEnabled = true;
+      const auth = await this.authClient.authorize(this.config.derivApiToken);
+      const isVirtualFlag = auth.is_virtual === 1;
+      const isVirtualLoginId = /^VR/i.test(auth.loginid.trim());
+
+      this.accountLoginId = auth.loginid;
+      this.accountBalance = auth.balance;
+      this.accountCurrency = auth.currency;
+      this.accountIsVirtual = isVirtualFlag && isVirtualLoginId;
+
+      if (!this.accountIsVirtual) {
+        // Hard permanent block against real-money tokens
+        this.authRejectedLive = true;
+        this.accountAuthorized = false;
+        this.automationEnabled = false;
+        this.riskEngine.setDemoVerified(false);
+        this.demoVerificationStatus = 'rejected_live';
+        this.demoVerificationNote = `REJECTED: Account ${auth.loginid} is NOT a verified Deriv DEMO account. Real-money execution is permanently disabled.`;
+        this.riskEngine.triggerEmergencyShutdown(this.demoVerificationNote);
+        this.authClient.disconnect();
+        this.broadcast();
+        return { ok: false, message: this.demoVerificationNote, status: 'rejected_live' };
+      }
+
+      this.authRejectedLive = false;
+      this.accountAuthorized = true;
+      this.demoVerificationStatus = 'verified_demo';
+      this.demoVerifiedAt = Date.now();
+      this.demoVerificationNote = `Verified Deriv DEMO account ${auth.loginid} (${auth.currency})`;
+      this.riskEngine.setDemoVerified(true);
+      this.riskEngine.setAccountBalance(auth.balance, auth.currency);
+
+      await this.authClient.subscribeBalance();
+      this.logger.info('api', this.demoVerificationNote);
+
+      const reconcileRes = await this.reconcileOpenContracts();
+      if (!reconcileRes.ok) {
         this.broadcast();
         return {
           ok: true,
-          message: 'Monitor-only mode enabled (set DERIV_API_TOKEN for demo order execution)',
+          message: `${this.demoVerificationNote}, but reconciliation needs retry: ${reconcileRes.message}`,
+          status: 'verified_demo',
         };
       }
+
+      this.broadcast();
+      return { ok: true, message: this.demoVerificationNote, status: 'verified_demo' };
+    } catch (err) {
+      this.accountAuthorized = false;
+      this.riskEngine.setDemoVerified(false);
+      this.demoVerificationStatus = 'failed';
+      this.demoVerificationNote = `Verification failed: ${(err as Error).message}`;
+      this.logger.error('api', this.demoVerificationNote);
+      this.broadcast();
+      return { ok: false, message: this.demoVerificationNote, status: 'failed' };
     }
-    this.automationEnabled = enabled;
-    this.logger.info('system', `Automated trading ${enabled ? 'enabled' : 'paused'}`);
+  }
+
+  /**
+   * Explicitly reconciles open contracts, persisted trades, and account balance with Deriv.
+   * Clears execution-uncertainty halt ONLY after Deriv confirms portfolio state cleanly.
+   */
+  async reconcileOpenContracts(): Promise<{ ok: boolean; message: string }> {
+    if (!this.authClient.isOpen() || !this.accountAuthorized) {
+      return { ok: false, message: 'Authenticated DEMO connection is not ready' };
+    }
+
+    try {
+      const bal = await this.authClient.getBalance();
+      this.accountBalance = bal.balance;
+      this.accountCurrency = bal.currency;
+      this.riskEngine.setAccountBalance(bal.balance, bal.currency);
+
+      const portfolio = await this.authClient.getPortfolio();
+      const accuContracts = portfolio.filter((c) => c.contract_type.toUpperCase() === 'ACCU');
+
+      if (accuContracts.length > 0) {
+        const c = accuContracts[0];
+        this.logger.warn('system', `Reconciled active ACCU contract #${c.contract_id} from Deriv portfolio`);
+        const poc = await this.authClient.subscribeOpenContract(c.contract_id);
+        this.handleOpenContractUpdate(poc);
+      } else if (this.openContract && !this.openContract.isSold) {
+        const snap = await this.authClient.getOpenContractSnapshot(this.openContract.contractId);
+        this.handleOpenContractUpdate(snap);
+      } else {
+        this.riskEngine.setOpenContractsCount(0);
+      }
+
+      this.riskEngine.clearExecutionUncertainty();
+      if (this.executionStatus.stage === 'uncertainty_halt') {
+        this.executionStatus = {
+          stage: 'idle',
+          message: 'Account reconciled cleanly — execution uncertainty cleared',
+          proposalId: null,
+          growthRate: null,
+          stake: null,
+          barrierSafetyScore: null,
+          contractId: this.openContract?.contractId ?? null,
+          updatedAt: Date.now(),
+        };
+      }
+      this.broadcast();
+      return {
+        ok: true,
+        message:
+          accuContracts.length > 0
+            ? `Reconciled ${accuContracts.length} active ACCU contract(s) and balance ${bal.balance.toFixed(2)} ${bal.currency}`
+            : `Reconciled clean portfolio (0 active ACCU contracts) and balance ${bal.balance.toFixed(2)} ${bal.currency}`,
+      };
+    } catch (err) {
+      const msg = `Portfolio reconciliation error: ${(err as Error).message}`;
+      this.logger.error('system', msg);
+      return { ok: false, message: msg };
+    }
+  }
+
+  setAutomationEnabled(enabled: boolean): { ok: boolean; message: string } {
+    if (!enabled) {
+      this.automationEnabled = false;
+      this.logger.info('system', 'Automated DEMO trading paused by operator');
+      this.broadcast();
+      return { ok: true, message: 'Automation paused' };
+    }
+
+    const dataQuality = this.marketData.assessQuality(this.currentSymbol);
+    const riskSnap = this.riskEngine.getSnapshot(this.minSymbolStake, dataQuality);
+
+    if (riskSnap.emergencyShutdown) {
+      return {
+        ok: false,
+        message: `Cannot enable automation while emergency shutdown is active: ${riskSnap.shutdownReason || 'Operator halt'}`,
+      };
+    }
+    if (riskSnap.executionUncertain) {
+      return {
+        ok: false,
+        message: `Cannot enable automation while execution uncertainty is active. Run reconciliation first.`,
+      };
+    }
+    if (!this.accountAuthorized || this.demoVerificationStatus !== 'verified_demo' || !this.accountIsVirtual) {
+      return {
+        ok: false,
+        message: 'DEMO account verification is required before enabling Auto Trading. Configure DERIV_API_TOKEN (demo account) and click Verify Demo.',
+      };
+    }
+    if (!this.authClient.isOpen()) {
+      return {
+        ok: false,
+        message: 'Authenticated Deriv DEMO WebSocket is disconnected.',
+      };
+    }
+    if (!dataQuality.isHealthy) {
+      return {
+        ok: false,
+        message: `Cannot enable automation while market data is unhealthy: ${dataQuality.reasons.join('; ')}`,
+      };
+    }
+
+    this.automationEnabled = true;
+    this.logger.info('system', `Automated DEMO trading ENABLED for ${this.accountLoginId} on ${this.currentSymbol}`);
     this.broadcast();
-    return { ok: true, message: enabled ? 'Automation enabled' : 'Automation paused' };
+    return { ok: true, message: `Auto Trading enabled on verified DEMO account ${this.accountLoginId}` };
   }
 
   emergencyStop(reason = 'Manual operator emergency stop'): void {
     this.automationEnabled = false;
     this.riskEngine.triggerEmergencyShutdown(reason);
-    if (this.openContract && !this.openContract.isSold && this.openContract.isValidToSell) {
+    if (this.openContract && !this.openContract.isSold && this.openContract.isValidToSell && this.authClient.isOpen()) {
       this.attemptConfirmedSell('EMERGENCY_EXIT', [reason]).catch(() => {
-        // Logged in attemptConfirmedSell
+        // Logged inside attemptConfirmedSell
       });
     }
     this.broadcast();
@@ -209,8 +476,9 @@ export class ApexTradingOrchestrator {
     this.lastEnsemble = null;
     this.lastAccumulator = null;
     this.minSymbolStake = null;
-    if (this.client.isOpen()) {
-      await this.client.forgetAllTicks();
+    this.supportedGrowthRates = [...ALLOWED_GROWTH_RATES];
+    if (this.publicClient.isOpen()) {
+      await this.publicClient.forgetAllTicks();
       await this.bootstrapSymbolData(symbol);
     }
     this.broadcast();
@@ -221,83 +489,24 @@ export class ApexTradingOrchestrator {
     if (!this.openContract || this.openContract.isSold) {
       return { ok: false, message: 'No open contract to sell' };
     }
+    if (!this.authClient.isOpen() || !this.accountAuthorized) {
+      return { ok: false, message: 'Authenticated DEMO connection is offline — cannot submit sell' };
+    }
     if (!this.openContract.isValidToSell) {
       return {
         ok: false,
         message: 'Contract currently reports selling unavailable — emergency monitoring active',
       };
     }
-    const ok = await this.attemptConfirmedSell('EMERGENCY_EXIT', ['Manual early sell requested by operator']);
+    const ok = await this.attemptConfirmedSell('EMERGENCY_EXIT', ['Manual early sell requested by operator'], true);
     return ok
       ? { ok: true, message: 'Sell confirmed by Deriv API' }
-      : { ok: false, message: 'Sell was not confirmed — contract remains monitored' };
-  }
-
-  private async reconcileAfterConnect(): Promise<void> {
-    if (!this.client.isOpen()) return;
-
-    // 1. Authorize if token is provided via env (never hardcoded)
-    if (this.config.derivApiToken) {
-      try {
-        const auth = await this.client.authorize(this.config.derivApiToken);
-        this.accountAuthorized = true;
-        this.accountIsVirtual = auth.is_virtual === 1;
-        this.accountLoginId = auth.loginid;
-        this.accountBalance = auth.balance;
-        this.accountCurrency = auth.currency;
-        this.riskEngine.setAccountBalance(auth.balance, auth.currency);
-        await this.client.subscribeBalance();
-        this.logger.info(
-          'api',
-          `Authorized Deriv ${this.accountIsVirtual ? 'DEMO' : 'LIVE'} account ${auth.loginid}`
-        );
-
-        // Hard safety gate: if token belongs to a LIVE account without explicit opt-in, halt!
-        if (!this.accountIsVirtual && (!this.config.allowLiveTrading || this.config.tradingMode !== 'live')) {
-          this.automationEnabled = false;
-          this.riskEngine.triggerEmergencyShutdown(
-            'Real-money Deriv token detected while system is locked to DEMO mode'
-          );
-        }
-
-        // Reconcile portfolio so open contracts are never forgotten across reconnects/restarts
-        await this.reconcileOpenContracts();
-      } catch (err) {
-        this.accountAuthorized = false;
-        this.logger.error('api', `Deriv authorization failed: ${(err as Error).message}`);
-      }
-    } else {
-      this.logger.info('api', 'No DERIV_API_TOKEN configured — running in public live market data mode');
-    }
-
-    // 2. Load history + subscribe to current symbol ticks
-    await this.bootstrapSymbolData(this.currentSymbol);
-    this.broadcast();
-  }
-
-  private async reconcileOpenContracts(): Promise<void> {
-    try {
-      const portfolio = await this.client.getPortfolio();
-      const accuContracts = portfolio.filter((c) => c.contract_type.toUpperCase() === 'ACCU');
-
-      if (accuContracts.length > 0) {
-        const c = accuContracts[0];
-        this.logger.warn('system', `Reconciled active ACCU contract #${c.contract_id} from Deriv portfolio`);
-        const poc = await this.client.subscribeOpenContract(c.contract_id);
-        this.handleOpenContractUpdate(poc);
-      } else if (this.openContract && !this.openContract.isSold) {
-        // Verify persisted contract snapshot before assuming it disappeared
-        const snap = await this.client.getOpenContractSnapshot(this.openContract.contractId);
-        this.handleOpenContractUpdate(snap);
-      }
-    } catch (err) {
-      this.logger.error('system', `Portfolio reconciliation error: ${(err as Error).message}`);
-    }
+      : { ok: false, message: 'Sell was not confirmed — contract reconciled and remains monitored' };
   }
 
   private async bootstrapSymbolData(symbol: string): Promise<void> {
     try {
-      const history = await this.client.getTicksHistory(symbol, 200);
+      const history = await this.publicClient.getTicksHistory(symbol, 200);
       this.marketData.clearSymbol(symbol);
       const count = this.marketData.ingestHistory(symbol, history.times, history.prices);
       this.logger.info('api', `Loaded ${count} historical ticks for ${symbol}`);
@@ -306,11 +515,13 @@ export class ApexTradingOrchestrator {
     }
 
     try {
-      const specs = await this.client.getContractsFor(symbol);
+      const specs = await this.publicClient.getContractsFor(symbol);
       if (specs.hasAccumulator) {
         this.minSymbolStake = specs.minStake;
+        this.supportedGrowthRates = specs.supportedGrowthRates;
       } else {
         this.minSymbolStake = null;
+        this.supportedGrowthRates = [];
         this.logger.warn('risk', `Symbol ${symbol} does not currently report ACCU availability`);
       }
     } catch (err) {
@@ -318,8 +529,8 @@ export class ApexTradingOrchestrator {
     }
 
     try {
-      await this.client.subscribeTicks(symbol);
-      this.logger.info('api', `Subscribed to live tick stream for ${symbol}`);
+      await this.publicClient.subscribeTicks(symbol);
+      this.logger.info('api', `Subscribed to public live tick stream for ${symbol}`);
     } catch (err) {
       this.logger.error('api', `Failed to subscribe to ticks for ${symbol}: ${(err as Error).message}`);
     }
@@ -343,61 +554,112 @@ export class ApexTradingOrchestrator {
     const now = Date.now();
     const buyPrice = Number(poc.buy_price ?? this.openContract?.buyPrice ?? 0);
     const profit = Number(poc.profit ?? 0);
-    const isSold = Number(poc.is_sold ?? 0) === 1 || poc.status === 'won' || poc.status === 'lost' || poc.status === 'sold';
+    const isSold =
+      Number(poc.is_sold ?? 0) === 1 ||
+      poc.status === 'won' ||
+      poc.status === 'lost' ||
+      poc.status === 'sold';
 
     const updated: OpenContractState = {
       contractId,
       proposalId: this.openContract?.proposalId ?? '',
       clientOrderId: this.openContract?.clientOrderId ?? '',
       symbol: poc.underlying ?? poc.symbol ?? this.openContract?.symbol ?? this.currentSymbol,
-      growthRate: (Number(poc.growth_rate ?? this.openContract?.growthRate ?? 0.01) as OpenContractState['growthRate']),
+      growthRate: (Number(
+        poc.growth_rate ?? this.openContract?.growthRate ?? 0.01
+      ) as OpenContractState['growthRate']),
       currency: poc.currency ?? this.openContract?.currency ?? this.accountCurrency,
       buyPrice,
       currentSpot: Number(poc.current_spot ?? this.openContract?.currentSpot ?? 0),
-      highBarrier: poc.high_barrier !== undefined ? Number(poc.high_barrier) : (this.openContract?.highBarrier ?? null),
-      lowBarrier: poc.low_barrier !== undefined ? Number(poc.low_barrier) : (this.openContract?.lowBarrier ?? null),
+      highBarrier:
+        poc.high_barrier !== undefined
+          ? Number(poc.high_barrier)
+          : (this.openContract?.highBarrier ?? null),
+      lowBarrier:
+        poc.low_barrier !== undefined
+          ? Number(poc.low_barrier)
+          : (this.openContract?.lowBarrier ?? null),
       bidPrice: poc.bid_price !== undefined ? Number(poc.bid_price) : null,
       profit,
       profitPct: buyPrice > 0 ? (profit / buyPrice) * 100 : 0,
       tickCount: Number(poc.tick_count ?? this.openContract?.tickCount ?? 0),
       tickPassed: Number(poc.tick_passed ?? this.openContract?.tickPassed ?? 0),
+      maximumTicks:
+        poc.maximum_ticks !== undefined
+          ? Number(poc.maximum_ticks)
+          : (this.openContract?.maximumTicks ?? null),
       isValidToSell: Number(poc.is_valid_to_sell ?? 0) === 1,
       isSold,
-      status: isSold ? (poc.status === 'won' ? 'won' : poc.status === 'lost' ? 'lost' : 'sold') : 'open',
+      status: isSold
+        ? poc.status === 'won'
+          ? 'won'
+          : poc.status === 'lost'
+            ? 'lost'
+            : 'sold'
+        : 'open',
       entryTime: this.openContract?.entryTime ?? (poc.date_start ? poc.date_start * 1000 : now),
       lastUpdateTime: now,
       sellUnavailableSince:
         !isSold && Number(poc.is_valid_to_sell ?? 0) !== 1
           ? (this.openContract?.sellUnavailableSince ?? now)
           : null,
+      sellAttemptCount: this.openContract?.sellAttemptCount ?? 0,
+      lastSellError: this.openContract?.lastSellError ?? null,
       emergencyMonitoring: !isSold && Number(poc.is_valid_to_sell ?? 0) !== 1,
       entryEnsembleScore: this.openContract?.entryEnsembleScore ?? 0,
       entryRegime: this.openContract?.entryRegime ?? 'unknown',
+      entryVolatility: this.openContract?.entryVolatility ?? null,
     };
 
     this.openContract = updated;
 
     if (isSold) {
-      this.logger.info('trade', `Contract #${contractId} closed (${updated.status}) PnL=${profit.toFixed(2)} ${updated.currency}`);
+      // Exactly-once PnL accounting guard against duplicate sell + stream events
+      if (this.store.markContractClosed(contractId)) {
+        this.logger.info(
+          'trade',
+          `Contract #${contractId} closed (${updated.status}) PnL=${profit.toFixed(2)} ${updated.currency}`
+        );
+        this.riskEngine.recordTradeOutcome(profit);
+        const existing = this.store.getState().trades.find((t) => t.contractId === contractId);
+        if (existing) {
+          this.store.upsertTrade({
+            ...existing,
+            exitTime: now,
+            exitSpot: updated.currentSpot,
+            profit,
+            profitPct: updated.profitPct,
+            outcome: profit > 0 ? 'win' : profit < 0 ? 'loss' : 'breakeven',
+            exitAction: existing.exitAction ?? (poc.status === 'lost' ? 'BARRIER_BREACH' : 'RECONCILED'),
+            ticksPassed: updated.tickPassed,
+          });
+        }
+      }
       this.store.setOpenContract(null);
       this.riskEngine.setOpenContractsCount(0);
-      this.riskEngine.recordTradeOutcome(profit);
-
-      const existing = this.store.getState().trades.find((t) => t.contractId === contractId);
-      if (existing) {
-        this.store.upsertTrade({
-          ...existing,
-          exitTime: now,
-          exitSpot: updated.currentSpot,
-          profit,
-          profitPct: updated.profitPct,
-          outcome: profit > 0 ? 'win' : profit < 0 ? 'loss' : 'breakeven',
-          exitAction: existing.exitAction ?? (poc.status === 'lost' ? 'BARRIER_BREACH' : 'RECONCILED'),
-          ticksPassed: updated.tickPassed,
-        });
-      }
       this.openContract = null;
       this.lastEarlySale = null;
+      this.executionStatus = {
+        stage: 'idle',
+        message: `Contract #${contractId} closed (${updated.status}) — PnL ${profit.toFixed(2)} ${updated.currency}`,
+        proposalId: null,
+        growthRate: null,
+        stake: null,
+        barrierSafetyScore: null,
+        contractId,
+        updatedAt: now,
+      };
+      // Refresh authoritative balance after close
+      if (this.authClient.isOpen() && this.accountAuthorized) {
+        this.authClient.getBalance()
+          .then((b) => {
+            this.accountBalance = b.balance;
+            this.accountCurrency = b.currency;
+            this.riskEngine.setAccountBalance(b.balance, b.currency);
+            this.broadcast();
+          })
+          .catch(() => {});
+      }
     } else {
       this.store.setOpenContract(updated);
       this.riskEngine.setOpenContractsCount(1);
@@ -435,15 +697,16 @@ export class ApexTradingOrchestrator {
 
     const dataQuality = this.marketData.assessQuality(this.currentSymbol);
 
-    // 1. Monitor open contract continuously for early exit
+    // 1. Monitor open contract continuously for adaptive early exit
     if (this.openContract && !this.openContract.isSold) {
-      const ticks = this.marketData.getTicks(this.currentSymbol, 8);
+      const recentTicks = this.marketData.getTicks(this.currentSymbol, 24);
+      const speedTail = recentTicks.slice(-8);
       let approachSpeed = 0;
-      if (ticks.length >= 2) {
-        const dt = Math.max(1, ticks[ticks.length - 1].epoch - ticks[0].epoch);
+      if (speedTail.length >= 2) {
+        const dt = Math.max(1, speedTail[speedTail.length - 1].epoch - speedTail[0].epoch);
         let sumAbs = 0;
-        for (let i = 1; i < ticks.length; i++) {
-          sumAbs += Math.abs(ticks[i].quote - ticks[i - 1].quote);
+        for (let i = 1; i < speedTail.length; i++) {
+          sumAbs += Math.abs(speedTail[i].quote - speedTail[i - 1].quote);
         }
         approachSpeed = sumAbs / dt;
       }
@@ -454,17 +717,18 @@ export class ApexTradingOrchestrator {
         dataQuality,
         barrierApproachSpeed: approachSpeed,
         riskConfig: this.config.risk,
+        recentTicks,
       });
       this.lastEarlySale = sale;
 
       if (sale.shouldSell) {
-        if (sale.canSellNow) {
+        if (sale.canSellNow && this.authClient.isOpen() && this.accountAuthorized) {
           await this.attemptConfirmedSell(sale.action, sale.reasons);
         } else {
           this.openContract.emergencyMonitoring = true;
           this.logger.warn(
             'risk',
-            `Emergency monitoring: ${sale.action} requested for #${this.openContract.contractId} but selling unavailable`
+            `Emergency monitoring: ${sale.action} requested for #${this.openContract.contractId} (sellable=${sale.canSellNow}, authOpen=${this.authClient.isOpen()})`
           );
         }
       }
@@ -472,22 +736,31 @@ export class ApexTradingOrchestrator {
       return;
     }
 
-    // 2. Automated entry when enabled & authorized
-    if (this.automationEnabled && this.accountAuthorized && this.client.isOpen()) {
+    // 2. Automated DEMO entry only when enabled, verified demo, auth open, and healthy feed
+    if (
+      this.automationEnabled &&
+      this.accountAuthorized &&
+      this.accountIsVirtual &&
+      this.demoVerificationStatus === 'verified_demo' &&
+      this.authClient.isOpen() &&
+      dataQuality.isHealthy
+    ) {
       const res = await this.entryEngine.attemptEntry({
-        client: this.client,
+        client: this.authClient,
         symbol: this.currentSymbol,
         accountAuthorized: this.accountAuthorized,
         accountIsVirtual: this.accountIsVirtual,
+        demoVerified: this.demoVerificationStatus === 'verified_demo',
         currency: this.accountCurrency,
         minSymbolStake: this.minSymbolStake,
+        growthRatesToEvaluate: this.supportedGrowthRates,
       });
       if (res.ensemble) this.lastEnsemble = res.ensemble;
       if (res.accumulator) this.lastAccumulator = res.accumulator;
       if (res.entered && res.openContract) {
         this.openContract = res.openContract;
         try {
-          await this.client.subscribeOpenContract(res.openContract.contractId);
+          await this.authClient.subscribeOpenContract(res.openContract.contractId);
         } catch (err) {
           this.logger.error(
             'api',
@@ -501,47 +774,98 @@ export class ApexTradingOrchestrator {
 
   private async attemptConfirmedSell(
     action: NonNullable<EarlySaleDecision['action']>,
-    reasons: string[]
+    reasons: string[],
+    bypassCooldown = false
   ): Promise<boolean> {
     if (!this.openContract || this.openContract.isSold || this.sellInFlight) return false;
+    const nowMs = Date.now();
+    // Prevent duplicate rapid sell requests (3-second cooldown unless manual operator request)
+    if (!bypassCooldown && nowMs - this.lastSellAttemptAt < 3000) return false;
+
     this.sellInFlight = true;
+    this.lastSellAttemptAt = nowMs;
     const contractId = this.openContract.contractId;
+    this.openContract.sellAttemptCount += 1;
+
+    this.executionStatus = {
+      stage: 'selling',
+      message: `Submitting confirmed early sell (${action}) for #${contractId}`,
+      proposalId: this.openContract.proposalId,
+      growthRate: this.openContract.growthRate,
+      stake: this.openContract.buyPrice,
+      barrierSafetyScore: null,
+      contractId,
+      updatedAt: nowMs,
+    };
+
     try {
       this.logger.info('trade', `Requesting confirmed sell (${action}) for #${contractId}`, { reasons });
-      const sellRes = await this.client.sellContract(contractId, 0);
+      const sellRes = await this.authClient.sellContract(contractId, 0);
       const profit = Math.round((sellRes.sold_for - this.openContract.buyPrice) * 100) / 100;
-      const now = Date.now();
+      const closeTime = Date.now();
 
-      const existing = this.store.getState().trades.find((t) => t.contractId === contractId);
-      if (existing) {
-        this.store.upsertTrade({
-          ...existing,
-          exitTime: now,
-          exitSpot: this.openContract.currentSpot,
-          profit,
-          profitPct: this.openContract.buyPrice > 0 ? (profit / this.openContract.buyPrice) * 100 : 0,
-          outcome: profit > 0 ? 'win' : profit < 0 ? 'loss' : 'breakeven',
-          exitAction: action,
-          exitReasons: reasons,
-          ticksPassed: this.openContract.tickPassed,
-        });
+      if (this.store.markContractClosed(contractId)) {
+        const existing = this.store.getState().trades.find((t) => t.contractId === contractId);
+        if (existing) {
+          this.store.upsertTrade({
+            ...existing,
+            exitTime: closeTime,
+            exitSpot: this.openContract.currentSpot,
+            profit,
+            profitPct: this.openContract.buyPrice > 0 ? (profit / this.openContract.buyPrice) * 100 : 0,
+            outcome: profit > 0 ? 'win' : profit < 0 ? 'loss' : 'breakeven',
+            exitAction: action,
+            exitReasons: reasons,
+            ticksPassed: this.openContract.tickPassed,
+          });
+        }
+        this.riskEngine.recordTradeOutcome(profit);
       }
 
       this.openContract = null;
       this.lastEarlySale = null;
       this.store.setOpenContract(null);
       this.riskEngine.setOpenContractsCount(0);
-      this.riskEngine.recordTradeOutcome(profit);
       this.accountBalance = sellRes.balance_after;
       this.riskEngine.setAccountBalance(sellRes.balance_after, this.accountCurrency);
+      this.executionStatus = {
+        stage: 'idle',
+        message: `Confirmed early sell #${contractId} for ${sellRes.sold_for.toFixed(2)} ${this.accountCurrency} (PnL ${profit.toFixed(2)})`,
+        proposalId: null,
+        growthRate: null,
+        stake: null,
+        barrierSafetyScore: null,
+        contractId,
+        updatedAt: closeTime,
+      };
       this.logger.info('trade', `Confirmed sell for #${contractId} soldFor=${sellRes.sold_for} pnl=${profit}`);
       return true;
     } catch (err) {
-      // NEVER falsely assume the contract closed if the sell API call fails
+      const errMsg = (err as Error).message;
+      // NEVER assume the contract closed — reconcile immediately and continue monitoring safely
       if (this.openContract) {
         this.openContract.emergencyMonitoring = true;
+        this.openContract.lastSellError = errMsg;
+        this.store.setOpenContract(this.openContract);
       }
-      this.logger.error('api', `Sell FAILED for #${contractId}: ${(err as Error).message}`);
+      this.executionStatus = {
+        stage: 'monitoring',
+        message: `Early sell rejected for #${contractId}: ${errMsg} — reconciling`,
+        proposalId: this.openContract?.proposalId ?? null,
+        growthRate: this.openContract?.growthRate ?? null,
+        stake: this.openContract?.buyPrice ?? null,
+        barrierSafetyScore: null,
+        contractId,
+        updatedAt: Date.now(),
+      };
+      this.logger.error('api', `Sell FAILED for #${contractId}: ${errMsg} — reconciling snapshot`);
+      // Safe snapshot reconciliation after sell error
+      if (this.authClient.isOpen()) {
+        this.authClient
+          .getOpenContractSnapshot(contractId)
+          .then((poc) => this.handleOpenContractUpdate(poc))
+          .catch(() => {});
+      }
       return false;
     } finally {
       this.sellInFlight = false;
@@ -568,29 +892,38 @@ export class ApexTradingOrchestrator {
     return {
       timestamp: Date.now(),
       phase: 1,
-      version: '1.0.0-phase1',
+      version: '1.1.0-demo-hardened',
       running: this.running,
       automationEnabled: this.automationEnabled,
-      tradingMode: this.riskEngine.getSnapshot().tradingMode,
-      liveAuthorized: this.riskEngine.getSnapshot().liveAuthorized,
+      tradingMode: 'demo',
+      liveAuthorized: false,
       symbol: this.currentSymbol,
       enabledSymbols: this.config.enabledSymbols,
+      supportedGrowthRates: this.supportedGrowthRates,
       account: {
-        connected: this.client.isOpen(),
+        connected: this.authClient.isOpen(),
         authorized: this.accountAuthorized,
         isVirtual: this.accountIsVirtual,
         loginId: this.accountLoginId,
         balance: this.accountBalance,
         currency: this.accountCurrency,
         hasToken: this.config.derivApiToken.length > 0,
+        demoVerificationStatus: this.demoVerificationStatus,
+        demoVerifiedAt: this.demoVerifiedAt,
+        demoVerificationNote: this.demoVerificationNote,
+        authConnectionStatus: this.authStatus,
+        authLastError: this.authLastError,
+        authLastHeartbeatAt: this.authLastHeartbeatAt,
       },
       connection: {
         wsUrl: this.config.derivWsUrl,
         appId: this.config.derivAppId,
-        status: this.connectionStatus,
-        reconnectAttempts: this.reconnectAttempts,
-        lastError: this.lastConnectionError,
+        status: this.publicStatus,
+        reconnectAttempts: this.publicReconnectAttempts,
+        lastError: this.publicLastError,
+        lastHeartbeatAt: this.publicLastHeartbeatAt,
       },
+      execution: this.executionStatus,
       dataQuality,
       latestTick: this.marketData.getLatestTick(this.currentSymbol),
       recentTicks: this.marketData.getTicks(this.currentSymbol, 120),

@@ -9,7 +9,8 @@ import { absDeltas, clamp, mean, percentile, returns, stdDev } from './indicator
 
 /**
  * Parses and strictly validates a Deriv ACCU proposal response.
- * Rejects quotes with missing or malformed barriers, invalid spot, or stale prices.
+ * Rejects quotes with missing or malformed barriers, invalid spot, bad payout,
+ * or ask price exceeding stake budget / available balance.
  */
 export function parseAndValidateQuote(
   proposal: DerivProposalData,
@@ -17,13 +18,16 @@ export function parseAndValidateQuote(
   growthRate: GrowthRate,
   requestedStake: number,
   currency: string,
-  minStake: number | null = null
+  minStake: number | null = null,
+  availableBalance: number | null = null
 ): AccumulatorQuote {
   const errors: string[] = [];
   const details = proposal.contract_details;
 
   const spot = Number(proposal.spot);
   const askPrice = Number(proposal.ask_price);
+  const payoutRaw = proposal.payout !== undefined ? Number(proposal.payout) : null;
+  const payout = payoutRaw !== null && Number.isFinite(payoutRaw) ? payoutRaw : null;
   const highRaw = details?.high_barrier ?? proposal.high_barrier;
   const lowRaw = details?.low_barrier ?? proposal.low_barrier;
   const highBarrier = Number(highRaw);
@@ -38,6 +42,9 @@ export function parseAndValidateQuote(
   if (!Number.isFinite(askPrice) || askPrice <= 0) {
     errors.push('Invalid proposal ask price');
   }
+  if (payout !== null && payout < askPrice) {
+    errors.push(`Invalid proposal payout (${payout}) below ask price (${askPrice})`);
+  }
   if (!Number.isFinite(highBarrier) || !Number.isFinite(lowBarrier)) {
     errors.push('Missing ACCU high/low barriers in proposal response');
   } else if (highBarrier <= lowBarrier) {
@@ -48,6 +55,10 @@ export function parseAndValidateQuote(
 
   if (Number.isFinite(askPrice) && askPrice > requestedStake * 1.05) {
     errors.push(`Ask price (${askPrice}) exceeds requested stake budget (${requestedStake})`);
+  }
+
+  if (availableBalance !== null && Number.isFinite(askPrice) && askPrice > availableBalance) {
+    errors.push(`Ask price (${askPrice}) exceeds available account balance (${availableBalance})`);
   }
 
   const maxStake =
@@ -86,6 +97,7 @@ export function parseAndValidateQuote(
     growthRate,
     stake: requestedStake,
     askPrice: Number.isFinite(askPrice) ? askPrice : 0,
+    payout,
     currency,
     spot: Number.isFinite(spot) ? spot : 0,
     highBarrier: Number.isFinite(highBarrier) ? highBarrier : 0,
@@ -137,7 +149,6 @@ export function evaluateAccumulatorQuotes(params: {
   const shortRets = returns(recentPrices);
   const shortTermVolatility = stdDev(shortRets);
 
-  // Absolute per-tick percentage excursions
   const tickMovePcts: number[] = [];
   for (let i = 1; i < recentPrices.length; i++) {
     if (recentPrices[i - 1] > 0) {
@@ -147,7 +158,6 @@ export function evaluateAccumulatorQuotes(params: {
   const recentExcursionP90 = percentile(tickMovePcts, 90);
   const recentExcursionMax = tickMovePcts.length > 0 ? Math.max(...tickMovePcts) : 0;
 
-  // Barrier approach speed (price units per second over last 6 ticks)
   const tail = ticks.slice(-6);
   let barrierApproachSpeed = 0;
   if (tail.length >= 2) {
@@ -174,15 +184,12 @@ export function evaluateAccumulatorQuotes(params: {
       };
     }
 
-    // Compare barrier half-width (%) against historical 90th-percentile and max tick excursions
     const p90Multiple = recentExcursionP90 > 0 ? quote.barrierDistancePct / recentExcursionP90 : 10;
     const maxMultiple = recentExcursionMax > 0 ? quote.barrierDistancePct / recentExcursionMax : 10;
 
-    // Approach speed ratio relative to half-barrier width in price units
     const halfBarrierAbs = quote.barrierWidth / 2;
     const approachSpeedRatio = halfBarrierAbs > 0 ? barrierApproachSpeed / halfBarrierAbs : 99;
 
-    // Heuristic per-tick survival estimate (Gaussian tail approximation — NOT guaranteed!)
     const volPct = shortTermVolatility * 100;
     const zLimit = volPct > 0 ? quote.barrierDistancePct / volPct : 6;
     const singleTickBreachProb = clamp(2 * (1 - normalCdf(zLimit)), 0.002, 0.95);
@@ -191,11 +198,9 @@ export function evaluateAccumulatorQuotes(params: {
 
     const expectedTicksBeforeExcursion = clamp(1 / singleTickBreachProb, 0, 500);
 
-    // Reward-to-risk check for remaining profit target vs full stake risk
     const targetProfit = quote.stake * targetTakeProfitPct;
     const rewardToRiskRatio = quote.stake > 0 ? targetProfit / quote.stake : 0;
 
-    // Barrier safety score (0..100): penalize tight barriers, high growth rates in elevated vol, fast approach
     const distScore = clamp((p90Multiple / 3.0) * 50, 0, 50);
     const maxExcursionScore = clamp((maxMultiple / 1.8) * 25, 0, 25);
     const speedScore = clamp((1 - Math.min(approachSpeedRatio, 1)) * 15, 0, 15);
@@ -224,7 +229,6 @@ export function evaluateAccumulatorQuotes(params: {
       );
     }
 
-    // Extra conservative guard on 4% and 5% growth rates
     if (quote.growthRate >= 0.04 && (p90Multiple < 2.8 || survivalEstimate < 0.72)) {
       rejectionReasons.push(
         `High growth rate (${(quote.growthRate * 100).toFixed(0)}%) rejected due to tight barrier margin`
@@ -243,14 +247,12 @@ export function evaluateAccumulatorQuotes(params: {
     };
   });
 
-  // Sort eligible candidates by conservative safety score first, then growth rate tie-breaker
   const eligibleCandidates = candidates
     .filter((c) => !c.rejected)
     .sort((a, b) => {
       if (Math.abs(b.barrierSafetyScore - a.barrierSafetyScore) > 3) {
         return b.barrierSafetyScore - a.barrierSafetyScore;
       }
-      // Prefer lower/safer growth rate when safety is close
       return a.quote.growthRate - b.quote.growthRate;
     });
 
@@ -260,7 +262,6 @@ export function evaluateAccumulatorQuotes(params: {
       ? 'No ACCU quotes available'
       : candidates[0].rejectionReasons[0] || `All ${candidates.length} growth-rate quotes rejected for inadequate barrier safety`;
 
-  // Unused variable guard for avgStepPct (kept for readability/extensibility)
   void avgStepPct;
 
   return {
@@ -276,7 +277,6 @@ export function evaluateAccumulatorQuotes(params: {
   };
 }
 
-/** Standard normal CDF approximation (Abramowitz & Stegun). */
 function normalCdf(x: number): number {
   if (x < 0) return 1 - normalCdf(-x);
   const t = 1 / (1 + 0.2316419 * x);

@@ -3,7 +3,7 @@ import { RefreshCw } from 'lucide-react';
 import type { LearningReport } from '../../engine/learningEngine';
 import { apiUrl } from '../config';
 
-export function LearningPanel() {
+export function LearningPanel({ authToken }: { authToken?: string | null }) {
   const [report, setReport] = useState<LearningReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -25,7 +25,12 @@ export function LearningPanel() {
 
   const applyWeights = async () => {
     setStatusMsg(null);
-    const res = await fetch(apiUrl('/api/learning/apply-weights'), { method: 'POST' });
+    const headers: Record<string, string> = {};
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const res = await fetch(apiUrl('/api/learning/apply-weights'), {
+      method: 'POST',
+      headers,
+    });
     const data = (await res.json()) as { message?: string; error?: string };
     setStatusMsg(data.message || data.error || 'Done');
     load();

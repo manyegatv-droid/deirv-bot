@@ -1,9 +1,11 @@
-import express from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
 import { ALLOWED_GROWTH_RATES } from '../engine/config';
 import { runBacktest } from '../engine/backtester';
 import type { ApexTradingOrchestrator } from '../engine/trader';
 import type { GrowthRate, LogCategory, Tick } from '../shared/types';
+import { verifySessionToken } from './crypto';
+import type { PlatformStore } from './platformStore';
 
 const symbolSchema = z.object({
   symbol: z.string().min(2).max(20).regex(/^[A-Z0-9_]+$/i),
@@ -29,8 +31,37 @@ const backtestSchema = z.object({
 
 const logCategories = new Set<LogCategory>(['system', 'api', 'risk', 'strategy', 'trade', 'error']);
 
-export function createApiRouter(orchestrator: ApexTradingOrchestrator): express.Router {
+export function createApiRouter(
+  orchestrator: ApexTradingOrchestrator,
+  platformStore: PlatformStore
+): express.Router {
   const router = express.Router();
+
+  /**
+   * Protects every mutating trading endpoint so unauthorized callers cannot
+   * start/stop automation, switch symbols, sell contracts, or alter risk state.
+   */
+  const requireOperatorAdmin = (req: Request, res: Response, next: NextFunction): void => {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({
+        ok: false,
+        error: 'Operator sign-in required. Sign in via the Admin tab to unlock trading controls.',
+      });
+      return;
+    }
+    const claims = verifySessionToken(token);
+    if (!claims || !platformStore.isSessionValid(claims.sid, claims.uid)) {
+      res.status(401).json({ ok: false, error: 'Session expired or revoked. Sign in again via Admin.' });
+      return;
+    }
+    if (claims.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'Admin operator role required for trading controls.' });
+      return;
+    }
+    next();
+  };
 
   router.get('/health', (_req, res) => {
     const snap = orchestrator.getSnapshot();
@@ -39,7 +70,9 @@ export function createApiRouter(orchestrator: ApexTradingOrchestrator): express.
       phase: snap.phase,
       running: snap.running,
       connection: snap.connection.status,
-      tradingMode: snap.tradingMode,
+      authConnection: snap.account.authConnectionStatus,
+      demoVerified: snap.account.demoVerificationStatus === 'verified_demo',
+      tradingMode: 'demo',
     });
   });
 
@@ -49,9 +82,13 @@ export function createApiRouter(orchestrator: ApexTradingOrchestrator): express.
     res.status(ready ? 200 : 503).json({
       ok: ready,
       running: snap.running,
-      derivConnection: snap.connection.status,
+      derivPublicConnection: snap.connection.status,
+      derivAuthConnection: snap.account.authConnectionStatus,
+      demoVerificationStatus: snap.account.demoVerificationStatus,
+      demoVerified: snap.account.demoVerificationStatus === 'verified_demo',
       dataHealthy: snap.dataQuality.isHealthy,
-      tradingMode: snap.tradingMode,
+      executionUncertain: snap.risk.executionUncertain,
+      tradingMode: 'demo',
       uptimeSec: Math.round(process.uptime()),
     });
   });
@@ -68,7 +105,17 @@ export function createApiRouter(orchestrator: ApexTradingOrchestrator): express.
     res.json({ logs: orchestrator.logger.getRecent(limit, category) });
   });
 
-  router.post('/symbol', async (req, res) => {
+  router.post('/demo/verify', requireOperatorAdmin, async (_req, res) => {
+    const result = await orchestrator.verifyDemoAccountAndReconcile();
+    res.status(result.ok ? 200 : 409).json(result);
+  });
+
+  router.post('/demo/reconcile', requireOperatorAdmin, async (_req, res) => {
+    const result = await orchestrator.reconcileOpenContracts();
+    res.status(result.ok ? 200 : 409).json(result);
+  });
+
+  router.post('/symbol', requireOperatorAdmin, async (req, res) => {
     const parsed = symbolSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ ok: false, error: 'Invalid symbol parameter' });
@@ -78,7 +125,7 @@ export function createApiRouter(orchestrator: ApexTradingOrchestrator): express.
     res.status(result.ok ? 200 : 400).json(result);
   });
 
-  router.post('/automation', (req, res) => {
+  router.post('/automation', requireOperatorAdmin, (req, res) => {
     const parsed = automationSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ ok: false, error: 'Invalid automation payload' });
@@ -88,19 +135,19 @@ export function createApiRouter(orchestrator: ApexTradingOrchestrator): express.
     res.status(result.ok ? 200 : 409).json(result);
   });
 
-  router.post('/emergency-stop', (req, res) => {
+  router.post('/emergency-stop', requireOperatorAdmin, (req, res) => {
     const parsed = emergencySchema.safeParse(req.body ?? {});
     const reason = parsed.success && parsed.data.reason ? parsed.data.reason : 'Manual operator emergency stop';
     orchestrator.emergencyStop(reason);
     res.json({ ok: true, message: 'Emergency shutdown activated' });
   });
 
-  router.post('/manual-restart', (_req, res) => {
+  router.post('/manual-restart', requireOperatorAdmin, (_req, res) => {
     const result = orchestrator.manualRestart();
     res.status(result.ok ? 200 : 409).json(result);
   });
 
-  router.post('/sell-now', async (_req, res) => {
+  router.post('/sell-now', requireOperatorAdmin, async (_req, res) => {
     const result = await orchestrator.triggerManualSell();
     res.status(result.ok ? 200 : 409).json(result);
   });

@@ -8,6 +8,7 @@ export class EngineLogger {
   private readonly maxEntries: number;
   private readonly logFilePath: string | null;
   private readonly listeners = new Set<(entry: LogEntry) => void>();
+  private readonly registeredSecrets = new Set<string>();
 
   constructor(dataDir?: string, maxEntries = 500) {
     this.maxEntries = maxEntries;
@@ -16,6 +17,14 @@ export class EngineLogger {
       this.logFilePath = path.join(dataDir, 'engine-logs.ndjson');
     } else {
       this.logFilePath = null;
+    }
+  }
+
+  /** Registers sensitive values (e.g. DERIV_API_TOKEN) so they are scrubbed from every message & payload. */
+  registerSecret(secret: string): void {
+    const trimmed = secret.trim();
+    if (trimmed.length >= 4) {
+      this.registeredSecrets.add(trimmed);
     }
   }
 
@@ -35,8 +44,8 @@ export class EngineLogger {
       timestamp: Date.now(),
       level,
       category,
-      message,
-      data: data ? redactSensitive(data) : undefined,
+      message: this.scrubString(message),
+      data: data ? this.redactSensitive(data) : undefined,
     };
 
     this.entries.push(entry);
@@ -81,20 +90,40 @@ export class EngineLogger {
       : this.entries;
     return filtered.slice(-Math.max(1, Math.min(limit, 500))).reverse();
   }
-}
 
-const SENSITIVE_KEY_PATTERN = /(token|secret|password|authorization|apiKey|api_key|cookie)/i;
-
-function redactSensitive(obj: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (SENSITIVE_KEY_PATTERN.test(k)) {
-      out[k] = '[REDACTED]';
-    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
-      out[k] = redactSensitive(v as Record<string, unknown>);
-    } else {
-      out[k] = v;
+  private scrubString(input: string): string {
+    let out = input;
+    for (const secret of this.registeredSecrets) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join('[REDACTED]');
+      }
     }
+    return out;
   }
-  return out;
+
+  private redactSensitive(obj: Record<string, unknown>): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (SENSITIVE_KEY_PATTERN.test(k)) {
+        out[k] = '[REDACTED]';
+      } else if (typeof v === 'string') {
+        out[k] = this.scrubString(v);
+      } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+        out[k] = this.redactSensitive(v as Record<string, unknown>);
+      } else if (Array.isArray(v)) {
+        out[k] = v.map((item) =>
+          typeof item === 'string'
+            ? this.scrubString(item)
+            : item && typeof item === 'object' && !Array.isArray(item)
+              ? this.redactSensitive(item as Record<string, unknown>)
+              : item
+        );
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
 }
+
+const SENSITIVE_KEY_PATTERN = /(token|secret|password|authorization|apiKey|api_key|cookie|passcode)/i;

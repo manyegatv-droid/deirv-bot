@@ -391,7 +391,7 @@ export function createCommercialRouter(deps: {
     res.json({ ok: true, report });
   });
 
-  router.post('/learning/apply-weights', (_req, res) => {
+  router.post('/learning/apply-weights', requireAdmin, (_req, res) => {
     const snap = orchestrator.getSnapshot();
     const report = learning.generateReport({
       symbol: snap.symbol,

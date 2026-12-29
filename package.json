@@ -8,7 +8,8 @@
     "build": "vite build",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "start": "tsx server.ts"
+    "start": "tsx server.ts",
+    "start:worker": "tsx src/server/worker.ts"
   },
   "engines": {
     "node": ">=22"

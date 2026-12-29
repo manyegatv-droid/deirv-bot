@@ -5,12 +5,21 @@ import type {
   EnsembleDecision,
   OpenContractState,
   RiskConfig,
+  Tick,
 } from '../shared/types';
+import { returns, stdDev } from './indicators';
 
 /**
- * Intelligent early-sale engine for open Accumulator contracts.
- * Evaluates PnL, barrier proximity, approach speed, volatility/momentum degradation,
- * entry signal validity, remaining reward-vs-risk, and max hold time.
+ * Adaptive, capital-preservation-first early-sale engine for open Accumulator contracts.
+ * Evaluates:
+ * - Current sale value (bidPrice) vs initial stake and potential full-stake loss
+ * - Barrier proximity & speed of approach
+ * - Directional tick momentum / reversals pushing toward the closer barrier
+ * - Volatility expansion relative to entry baseline
+ * - Entry signal validity & market regime shifts
+ * - Remaining duration / max ticks opportunity
+ *
+ * Never assumes early selling is available or profitable.
  */
 export function evaluateEarlySale(params: {
   contract: OpenContractState;
@@ -18,6 +27,7 @@ export function evaluateEarlySale(params: {
   dataQuality: DataQualityReport;
   barrierApproachSpeed: number; // abs price units / sec
   riskConfig: RiskConfig;
+  recentTicks?: Tick[];
   nowMs?: number;
 }): EarlySaleDecision {
   const {
@@ -26,17 +36,24 @@ export function evaluateEarlySale(params: {
     dataQuality,
     barrierApproachSpeed,
     riskConfig,
+    recentTicks = [],
     nowMs = Date.now(),
   } = params;
 
   const heldSeconds = Math.max(0, (nowMs - contract.entryTime) / 1000);
+  const saleValue = contract.bidPrice !== null && Number.isFinite(contract.bidPrice)
+    ? contract.bidPrice
+    : null;
+  const effectiveProfit =
+    saleValue !== null && contract.buyPrice > 0 ? saleValue - contract.buyPrice : contract.profit;
   const profit = contract.profit;
-  const profitPct = contract.buyPrice > 0 ? profit / contract.buyPrice : 0;
+  const profitPct = contract.buyPrice > 0 ? effectiveProfit / contract.buyPrice : 0;
 
   let upperDistPct: number | null = null;
   let lowerDistPct: number | null = null;
   let minBarrierDistPct: number | null = null;
   let approachSpeedRatio = 0;
+  let closerToUpper = true;
 
   if (
     contract.highBarrier !== null &&
@@ -45,6 +62,7 @@ export function evaluateEarlySale(params: {
   ) {
     const upperDist = contract.highBarrier - contract.currentSpot;
     const lowerDist = contract.currentSpot - contract.lowBarrier;
+    closerToUpper = upperDist <= lowerDist;
     upperDistPct = (upperDist / contract.currentSpot) * 100;
     lowerDistPct = (lowerDist / contract.currentSpot) * 100;
     minBarrierDistPct = Math.min(upperDistPct, lowerDistPct);
@@ -53,9 +71,34 @@ export function evaluateEarlySale(params: {
     approachSpeedRatio = barrierApproachSpeed / minDistAbs;
   }
 
+  // Compute adverse tick velocity (directed movement toward the closer barrier)
+  let adverseVelocityRatio = 0;
+  if (recentTicks.length >= 4 && contract.highBarrier !== null && contract.lowBarrier !== null) {
+    const tail = recentTicks.slice(-4);
+    const netMove = tail[tail.length - 1].quote - tail[0].quote;
+    const movingTowardCloserBarrier = (closerToUpper && netMove > 0) || (!closerToUpper && netMove < 0);
+    if (movingTowardCloserBarrier) {
+      const dt = Math.max(1, tail[tail.length - 1].epoch - tail[0].epoch);
+      const minDistAbs = Math.max(
+        0.000001,
+        closerToUpper
+          ? contract.highBarrier - contract.currentSpot
+          : contract.currentSpot - contract.lowBarrier
+      );
+      adverseVelocityRatio = Math.abs(netMove) / dt / minDistAbs;
+    }
+  }
+
+  // Compute short-term volatility expansion relative to entry baseline
+  let volatilityExpansionRatio: number | null = null;
+  if (contract.entryVolatility !== null && contract.entryVolatility > 0 && recentTicks.length >= 12) {
+    const currentVol = stdDev(returns(recentTicks.slice(-20).map((t) => t.quote)));
+    volatilityExpansionRatio = currentVol / contract.entryVolatility;
+  }
+
   const targetProfitAmt = contract.buyPrice * riskConfig.takeProfitPct;
-  const remainingReward = Math.max(0, targetProfitAmt - profit);
-  const currentValueAtRisk = contract.buyPrice + Math.max(0, profit);
+  const remainingReward = Math.max(0, targetProfitAmt - effectiveProfit);
+  const currentValueAtRisk = saleValue !== null ? Math.max(saleValue, contract.buyPrice) : contract.buyPrice + Math.max(0, effectiveProfit);
   const remainingRewardVsRisk =
     currentValueAtRisk > 0 ? remainingReward / currentValueAtRisk : null;
 
@@ -78,7 +121,7 @@ export function evaluateEarlySale(params: {
     action = 'SELL_FOR_PROFIT';
     urgency = 'high';
     reasons.push(
-      `Profit target reached (${(profitPct * 100).toFixed(2)}% >= ${(riskConfig.takeProfitPct * 100).toFixed(2)}%)`
+      `Profit target reached (${(profitPct * 100).toFixed(2)}% >= ${(riskConfig.takeProfitPct * 100).toFixed(2)}%) — securing gain`
     );
   }
   // 3. Barrier proximity & fast approach speed
@@ -89,7 +132,35 @@ export function evaluateEarlySale(params: {
       `Price dangerously close to barrier (dist=${minBarrierDistPct.toFixed(4)}%, speedRatio=${approachSpeedRatio.toFixed(2)})`
     );
   }
-  // 4. Max holding time limit
+  // 4. Strong adverse tick momentum accelerating toward nearest barrier
+  else if (adverseVelocityRatio >= 0.55) {
+    action = 'SELL_TO_REDUCE_RISK';
+    urgency = 'high';
+    reasons.push(
+      `Adverse tick momentum accelerating toward ${closerToUpper ? 'upper' : 'lower'} barrier (ratio=${adverseVelocityRatio.toFixed(2)})`
+    );
+  }
+  // 5. Volatility expansion significantly above entry conditions
+  else if (volatilityExpansionRatio !== null && volatilityExpansionRatio >= 1.85) {
+    action = 'SELL_TO_REDUCE_RISK';
+    urgency = 'high';
+    reasons.push(
+      `Short-term volatility expanded ${volatilityExpansionRatio.toFixed(2)}x above entry baseline — exiting to protect capital`
+    );
+  }
+  // 6. Approaching max ticks / remaining opportunity exhausted
+  else if (
+    contract.maximumTicks !== null &&
+    contract.maximumTicks > 5 &&
+    contract.tickPassed >= contract.maximumTicks - 2
+  ) {
+    action = 'CLOSE_AT_TIME_LIMIT';
+    urgency = 'high';
+    reasons.push(
+      `Approaching contract max ticks (${contract.tickPassed}/${contract.maximumTicks})`
+    );
+  }
+  // 7. Max holding time limit
   else if (heldSeconds >= riskConfig.maxHoldSeconds) {
     action = 'CLOSE_AT_TIME_LIMIT';
     urgency = 'high';
@@ -97,7 +168,7 @@ export function evaluateEarlySale(params: {
       `Max holding time reached (${heldSeconds.toFixed(0)}s >= ${riskConfig.maxHoldSeconds}s)`
     );
   }
-  // 5. Original entry signal invalidated
+  // 8. Original entry signal invalidated
   else if (
     ensemble &&
     (ensemble.blockingStrategies.length > 0 || ensemble.score < contract.entryEnsembleScore - 22)
@@ -110,10 +181,12 @@ export function evaluateEarlySale(params: {
         : `Ensemble score deteriorated (${ensemble.score} vs entry ${contract.entryEnsembleScore})`
     );
   }
-  // 6. Lock in modest gain when remaining reward vs full risk becomes poor
+  // 9. Lock in modest gain when remaining reward vs full risk becomes poor
   else if (
     profitPct >= riskConfig.takeProfitPct * 0.65 &&
-    (approachSpeedRatio >= 0.55 || (remainingRewardVsRisk !== null && remainingRewardVsRisk < 0.03))
+    (approachSpeedRatio >= 0.55 ||
+      adverseVelocityRatio >= 0.3 ||
+      (remainingRewardVsRisk !== null && remainingRewardVsRisk < 0.03))
   ) {
     action = 'SELL_FOR_PROFIT';
     urgency = 'medium';
@@ -121,7 +194,7 @@ export function evaluateEarlySale(params: {
       `Locking in ${(profitPct * 100).toFixed(2)}% gain as remaining reward/risk tightened`
     );
   } else {
-    reasons.push('Contract remains within safe barrier corridor and risk bounds');
+    reasons.push('Contract remains within safe barrier corridor and risk bounds — holding');
   }
 
   const shouldSell = action !== 'HOLD';
@@ -140,7 +213,7 @@ export function evaluateEarlySale(params: {
     reasons,
     urgency,
     metrics: {
-      profit,
+      profit: effectiveProfit,
       profitPct: Math.round(profitPct * 10000) / 100,
       heldSeconds: Math.round(heldSeconds * 10) / 10,
       upperDistPct: upperDistPct !== null ? Math.round(upperDistPct * 10000) / 10000 : null,
@@ -150,6 +223,10 @@ export function evaluateEarlySale(params: {
       approachSpeedRatio: Math.round(approachSpeedRatio * 1000) / 1000,
       remainingRewardVsRisk:
         remainingRewardVsRisk !== null ? Math.round(remainingRewardVsRisk * 10000) / 10000 : null,
+      saleValue,
+      volatilityExpansionRatio:
+        volatilityExpansionRatio !== null ? Math.round(volatilityExpansionRatio * 100) / 100 : null,
+      adverseVelocityRatio: Math.round(adverseVelocityRatio * 1000) / 1000,
     },
   };
 }

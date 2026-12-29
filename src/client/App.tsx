@@ -124,9 +124,11 @@ export default function App() {
   const sendPost = async (url: string, body?: Record<string, unknown>) => {
     setActionMsg(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
       const res = await fetch(apiUrl(url), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: body ? JSON.stringify(body) : undefined,
       });
       const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
@@ -328,19 +330,43 @@ export default function App() {
                           : 'bg-rose-500'
                     }`}
                   />
-                  {snapshot?.connection.status === 'connected'
-                    ? 'Deriv Connected'
-                    : snapshot?.connection.status || 'Connecting'}
+                  Public Feed: {snapshot?.connection.status === 'connected' ? 'Live' : snapshot?.connection.status || 'Connecting'}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span className="text-amber-300 font-medium">
-                  Mode: {(snapshot?.tradingMode || 'demo').toUpperCase()}
+                <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      snapshot?.account.authConnectionStatus === 'connected' && snapshot?.account.authorized
+                        ? 'bg-emerald-500'
+                        : snapshot?.account.authConnectionStatus === 'reconnecting'
+                          ? 'bg-amber-500'
+                          : 'bg-slate-500'
+                    }`}
+                  />
+                  Auth Socket: {snapshot?.account.authConnectionStatus || 'disconnected'}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>
-                  {snapshot?.account.authorized
-                    ? `${snapshot.account.loginId} (${snapshot.account.isVirtual ? 'Demo' : 'Live'})`
-                    : 'Public Feed'}
+                <span
+                  className={`font-medium ${
+                    snapshot?.account.demoVerificationStatus === 'verified_demo'
+                      ? 'text-emerald-400'
+                      : snapshot?.account.demoVerificationStatus === 'rejected_live' ||
+                          snapshot?.account.demoVerificationStatus === 'failed'
+                        ? 'text-rose-400'
+                        : 'text-amber-300'
+                  }`}
+                >
+                  {snapshot?.account.demoVerificationStatus === 'verified_demo'
+                    ? `DEMO Verified (${snapshot.account.loginId})`
+                    : snapshot?.account.demoVerificationStatus === 'rejected_live'
+                      ? 'LIVE Rejected (Locked)'
+                      : snapshot?.account.demoVerificationStatus === 'no_token'
+                        ? 'DEMO Token Not Set'
+                        : snapshot?.account.demoVerificationStatus === 'verifying'
+                          ? 'Verifying DEMO...'
+                          : snapshot?.account.demoVerificationStatus === 'failed'
+                            ? 'DEMO Verify Failed'
+                            : 'DEMO Unverified'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className={dataHealthy ? 'text-emerald-400' : 'text-amber-400'}>
@@ -348,7 +374,7 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <select
                   aria-label="Market symbol"
                   value={snapshot?.symbol || 'R_100'}
@@ -363,6 +389,20 @@ export default function App() {
                 </select>
 
                 <button
+                  onClick={() => sendPost('/api/demo/verify')}
+                  className="px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 whitespace-nowrap shrink-0"
+                >
+                  Verify Demo
+                </button>
+
+                <button
+                  onClick={() => sendPost('/api/demo/reconcile')}
+                  className="px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 whitespace-nowrap shrink-0"
+                >
+                  Reconcile
+                </button>
+
+                <button
                   onClick={() => sendPost('/api/automation', { enabled: !snapshot?.automationEnabled })}
                   className={`px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                     snapshot?.automationEnabled
@@ -373,7 +413,7 @@ export default function App() {
                   {snapshot?.automationEnabled ? (
                     <>
                       <Pause className="w-3.5 h-3.5" />
-                      Pause
+                      Auto ON
                     </>
                   ) : (
                     <>
@@ -394,6 +434,20 @@ export default function App() {
                 )}
               </div>
             </section>
+
+            {userRole !== 'admin' && (
+              <div className="bg-slate-900/80 border border-slate-800 rounded-md px-4 py-2 text-xs text-slate-300 flex items-center justify-between gap-4">
+                <span>
+                  Trading controls are protected. Sign in via the <strong className="text-slate-100">Admin</strong> tab to unlock Demo Verify, Reconcile, Auto Trading, and Emergency Stop.
+                </span>
+                <button
+                  onClick={() => setView('admin')}
+                  className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-100 rounded text-xs font-medium whitespace-nowrap"
+                >
+                  Open Admin
+                </button>
+              </div>
+            )}
 
             {/* Terminal Sub-navigation */}
             <div className="flex flex-wrap items-center gap-1 p-1 bg-[#111827] border border-slate-800 rounded-md w-fit text-xs">
@@ -427,6 +481,21 @@ export default function App() {
                 <span>{actionMsg}</span>
                 <button onClick={() => setActionMsg(null)} className="text-slate-400 hover:text-slate-200">
                   Dismiss
+                </button>
+              </div>
+            )}
+
+            {risk?.executionUncertain && (
+              <div className="bg-amber-950/50 border border-amber-600/60 rounded-md px-4 py-3 text-sm text-amber-200 flex items-center justify-between gap-3">
+                <span className="flex items-center gap-3">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+                  Execution uncertainty halt: {risk.uncertaintyReason || 'API response was ambiguous'}. Trading paused until reconciliation completes.
+                </span>
+                <button
+                  onClick={() => sendPost('/api/demo/reconcile')}
+                  className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded text-xs font-medium whitespace-nowrap"
+                >
+                  Reconcile Now
                 </button>
               </div>
             )}
@@ -525,8 +594,18 @@ export default function App() {
                             <span>#{snapshot.openContract.contractId}</span>
                           </div>
                           <div className="flex justify-between">
-                            <span className="text-slate-400">Growth Rate</span>
-                            <span>{(snapshot.openContract.growthRate * 100).toFixed(0)}%</span>
+                            <span className="text-slate-400">Stake / Growth</span>
+                            <span>
+                              {formatNum(snapshot.openContract.buyPrice)} {snapshot.openContract.currency} · {(snapshot.openContract.growthRate * 100).toFixed(0)}%
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">Current Sale Value</span>
+                            <span>
+                              {snapshot.openContract.bidPrice !== null
+                                ? `${formatNum(snapshot.openContract.bidPrice)} ${snapshot.openContract.currency}`
+                                : '—'}
+                            </span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-slate-400">Current PnL</span>
@@ -536,13 +615,20 @@ export default function App() {
                             </span>
                           </div>
                           <div className="flex justify-between">
-                            <span className="text-slate-400">Ticks Passed</span>
-                            <span>{snapshot.openContract.tickPassed}</span>
+                            <span className="text-slate-400">Ticks / Sellable</span>
+                            <span>
+                              {snapshot.openContract.tickPassed} · {snapshot.openContract.isValidToSell ? 'Yes' : 'No'}
+                            </span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-slate-400">High / Low Barrier</span>
                             <span>{formatNum(snapshot.openContract.highBarrier)} / {formatNum(snapshot.openContract.lowBarrier)}</span>
                           </div>
+                          {snapshot.openContract.lastSellError && (
+                            <div className="text-amber-300 font-sans border border-amber-500/30 bg-amber-950/20 rounded px-2.5 py-1.5">
+                              Last sell error: {snapshot.openContract.lastSellError}
+                            </div>
+                          )}
                           {snapshot.lastEarlySale && (
                             <div className="pt-2 border-t border-slate-800 text-slate-300 font-sans">
                               Exit Engine: <strong className="text-sky-300">{snapshot.lastEarlySale.action}</strong>
@@ -557,12 +643,27 @@ export default function App() {
                           </button>
                         </div>
                       ) : (
-                        <div className="text-xs text-slate-400 space-y-2">
+                        <div className="text-xs text-slate-400 space-y-2.5">
                           <p>No open Accumulator contract.</p>
-                          <p className="text-slate-500">
-                            {ensemble && !ensemble.eligible
-                              ? `Entry blocked: ${ensemble.blockedBy[0]}`
-                              : 'Connect a demo Deriv token in server env or Account Vault to execute.'}
+                          <div className="border border-slate-800 bg-slate-900/50 rounded-md p-3 space-y-1">
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-slate-400">Execution Stage</span>
+                              <span className="text-sky-300 font-mono-data uppercase">
+                                {snapshot?.execution.stage.replaceAll('_', ' ') || 'idle'}
+                              </span>
+                            </div>
+                            <p className="text-slate-300 leading-relaxed">
+                              {snapshot?.execution.message || 'Awaiting market evaluation'}
+                            </p>
+                            {snapshot?.execution.proposalId && (
+                              <div className="text-[11px] text-slate-500 font-mono-data">
+                                Proposal: {snapshot.execution.proposalId} · Growth:{' '}
+                                {snapshot.execution.growthRate ? `${(snapshot.execution.growthRate * 100).toFixed(0)}%` : '—'}
+                              </div>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500">
+                            Supported rates: {(snapshot?.supportedGrowthRates ?? []).map((r) => `${(r * 100).toFixed(0)}%`).join(', ') || 'Checking'} · Consec. losses: {risk?.consecutiveLosses ?? 0}/2
                           </p>
                         </div>
                       )}
@@ -657,7 +758,7 @@ export default function App() {
               </section>
             )}
 
-            {activeTab === 'learning' && <LearningPanel />}
+            {activeTab === 'learning' && <LearningPanel authToken={authToken} />}
             {activeTab === 'reports' && <ReportsPanel />}
 
             {activeTab === 'risk' && (

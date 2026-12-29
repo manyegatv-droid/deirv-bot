@@ -18,11 +18,14 @@ Conservative, explainable automated **Deriv Accumulator (`ACCU`)** scalping plat
 ---
 
 ## Key Features
+- **Isolated Dual Deriv Connections**: Dedicated **public** WebSocket feed (no token required) for ticks/history/`contracts_for`, plus a separate **authenticated** WebSocket (backend-only `DERIV_API_TOKEN`) for verified **DEMO** execution, balance, `proposal_open_contract`, and portfolio reconciliation.
+- **Hard Demo-Only Verification**: Real-money accounts are permanently rejected in this build (`is_virtual === 1` and virtual `VR*` login ID required before Auto Trading can turn ON).
 - **12 Independent Strategy Modules** feeding a weighted **80/100 ensemble** (`barrier_safety` 25%, `volatility_suitability` 20%, `momentum_tick_pressure` 15%, `mtf_alignment` 15%, `market_structure` 10%, `breakout_pullback` 10%, `reversal_exhaustion` 5%).
-- **Accumulator Quote Validator**: Strictly checks official Deriv `ACCU` proposals (`high_barrier`, `low_barrier`, spot bounds, min/max stake), approach speed, excursions, and compares growth rates (`0.01`–`0.05`) conservatively.
-- **Conservative Risk Engine**: Max 1 open contract, 0.25% stake target, max 2 consecutive losses, 1% daily and 3% weekly loss limits, zero martingale/loss chasing, explicit live-mode lock, emergency stop, and manual restart.
+- **Accumulator Quote Validator**: Strictly checks official Deriv `ACCU` proposals (`high_barrier`, `low_barrier`, spot bounds, payout, available balance, min/max stake), approach speed, excursions, and supported growth rates (`0.01`–`0.05`) conservatively.
+- **Adaptive Early-Exit Engine**: Evaluates sale value (`bid_price`), barrier proximity, approach speed, adverse tick momentum, volatility expansion, remaining max-tick opportunity, max holding time, and signal invalidation — with safe reconciliation on rejected sales.
+- **Conservative Risk Engine**: Max 1 open contract, 0.25% stake target, max 2 consecutive losses, 1% daily and 3% weekly loss limits, zero martingale/loss chasing, API execution-uncertainty halt until reconciliation, emergency stop, and manual restart.
+- **Protected Trading Controls**: Every mutating trading endpoint (`/api/demo/verify`, `/api/demo/reconcile`, `/api/symbol`, `/api/automation`, `/api/emergency-stop`, `/api/manual-restart`, `/api/sell-now`, `/api/learning/apply-weights`) requires a valid server-verified Admin Bearer session (kept strictly in React memory).
 - **Local Explainable Learning & Reporting**: Zero-cost pattern analysis, false-breakout detection, score-bucket calibration, correlation weight suggestions (safety floors preserved), daily/weekly summaries, and formula-safe CSV exports.
-- **Commercial Multi-Tenant Platform**: Public website, pricing plans, customer accounts (`scrypt` passwords, in-memory HMAC-SHA256 Bearer sessions), **AES-256-GCM** encrypted per-customer Deriv token vault (never asks for passwords), unique account-bound license keys, device/session caps, admin console with first-run claim form, audit logs, and backups.
 
 ---
 
@@ -32,8 +35,12 @@ Requirements: **Node.js >= 22**, **npm >= 10**.
 
 ```bash
 cp .env.example .env
-# Keep TRADING_MODE=demo and ALLOW_LIVE_TRADING=false
-# Optional: add a Deriv DEMO API token to DERIV_API_TOKEN for demo order execution
+# Required for demo execution:
+#   DERIV_APP_ID=<your numeric Deriv app id> (1089 works for testing)
+#   DERIV_API_TOKEN=<your Deriv DEMO account token with Read + Trade scope>
+#   SESSION_SECRET=<32+ random chars>
+#   ENCRYPTION_KEY=<32+ random chars>
+# Leave TRADING_MODE=demo and ALLOW_LIVE_TRADING=false (real-money trading is disabled in code)
 npm install
 npm test
 npx tsc --noEmit
@@ -41,7 +48,9 @@ npm run build
 npm run dev
 ```
 
-Visit `http://localhost:3000`. Public live Deriv tick streaming works even without `DERIV_API_TOKEN`.
+Visit `http://localhost:3000`:
+1. Open the **Admin** tab to claim your first-run admin password (unlocks protected trading controls).
+2. Return to **Terminal**, click **Verify Demo** to verify your `DERIV_API_TOKEN` belongs to a Deriv DEMO account (`VR*`), then click **Start Auto**.
 
 ---
 
@@ -49,13 +58,13 @@ Visit `http://localhost:3000`. Public live Deriv tick streaming works even witho
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | Liveness check (`ok`, `uptimeSec`, `tradingMode`, `derivConnection`, `dataHealthy`) — zero secrets exposed |
+| `GET /health` | Liveness check (`ok`, `uptimeSec`, `tradingMode`, `derivPublicConnection`, `derivAuthConnection`, `demoVerified`, `dataHealthy`, `executionUncertain`) — zero secrets exposed |
 | `GET /api/health` | API health summary |
-| `GET /api/health/ready` | Readiness check (`200` when engine running & Deriv stream connected; `503` otherwise) |
+| `GET /api/health/ready` | Readiness check (`200` when engine running & public Deriv stream connected; `503` otherwise) |
 
 ---
 
-## Deployment: GitHub + Vercel (Frontend) + Always-On Backend
+## Deployment: GitHub + Vercel (Frontend) + Always-On Backend / Worker
 
 ### 1. Push to GitHub
 Never commit `.env`, `data/`, database files, backups, or certificates (protected by `.gitignore`).
@@ -63,7 +72,7 @@ Never commit `.env`, `data/`, database files, backups, or certificates (protecte
 ```bash
 git status
 git add .
-git commit -m "Prepare APEX Accumulator Scalper AI for GitHub and Vercel"
+git commit -m "Harden Deriv demo execution lifecycle"
 git remote add origin https://github.com/<your-username>/<your-repo>.git
 git push -u origin github-vercel-test
 ```
@@ -76,16 +85,21 @@ git push -u origin github-vercel-test
    - `VITE_WS_URL=wss://api.your-backend-host.com/ws` *(optional — auto-derived from `VITE_API_BASE_URL`)*
 4. **NEVER** add `DERIV_API_TOKEN`, `ENCRYPTION_KEY`, `SESSION_SECRET`, or `ADMIN_PASSCODE` to Vercel or any `VITE_` variable.
 
-### 3. Deploy Persistent Node.js Backend Separately
-Run the included `Dockerfile` / `docker-compose.yml` on an always-on Linux VPS or container host (see `DEPLOYMENT.md` for full details and Kenya compliance review):
+### 3. Deploy Persistent Node.js Backend / Worker Separately
+Run the included `Dockerfile` / `docker-compose.yml` on an always-on Linux VPS or container host (see `DEPLOYMENT.md` for full details):
 
 ```bash
 cp .env.example .env
-# Set strong random SESSION_SECRET and ENCRYPTION_KEY (32+ chars each)
+# Set DERIV_APP_ID, DERIV_API_TOKEN (demo only), SESSION_SECRET, ENCRYPTION_KEY
 # Set ALLOWED_ORIGINS=https://<your-vercel-app>.vercel.app
-# Keep TRADING_MODE=demo and ALLOW_LIVE_TRADING=false
 docker compose up -d --build
 ```
+
+For a headless background trading worker without Vite/UI hosting, run:
+```bash
+npm run start:worker
+```
+*(Set `AUTO_START_DEMO_TRADING=true` only after verifying your demo token; the worker exposes `/health` and `/health/ready` on `WORKER_HEALTH_PORT`, default `3001`.)*
 
 Verify:
 ```bash
@@ -104,5 +118,6 @@ curl https://api.your-backend-host.com/api/health/ready
 | `npx tsc --noEmit` | Run strict TypeScript typechecking |
 | `npm run build` | Build production frontend SPA into `dist/` |
 | `npm run start` | Start production Express + WebSocket backend (`NODE_ENV=production`) |
+| `npm run start:worker` | Start standalone persistent DEMO trading worker (`src/server/worker.ts`) |
 
 See [`DEPLOYMENT.md`](./DEPLOYMENT.md) for hosting comparisons, backups, security checklist, and legal/compliance notes.

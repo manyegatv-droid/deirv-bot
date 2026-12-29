@@ -12,12 +12,15 @@ export interface PersistedRiskState {
   consecutiveLosses: number;
   emergencyShutdown: boolean;
   shutdownReason: string | null;
+  executionUncertain?: boolean;
+  uncertaintyReason?: string | null;
 }
 
 export interface PersistedEngineState {
   trades: TradeRecord[];
   openContract: OpenContractState | null;
   usedClientOrderIds: string[];
+  closedContractIds: string[];
   riskState: PersistedRiskState | null;
   lastSavedAt: number;
 }
@@ -27,6 +30,7 @@ function getDefaultState(): PersistedEngineState {
     trades: [],
     openContract: null,
     usedClientOrderIds: [],
+    closedContractIds: [],
     riskState: null,
     lastSavedAt: Date.now(),
   };
@@ -64,10 +68,18 @@ export class EngineStore {
         usedClientOrderIds: Array.isArray(parsed.usedClientOrderIds)
           ? parsed.usedClientOrderIds
           : [],
+        closedContractIds: Array.isArray(parsed.closedContractIds)
+          ? parsed.closedContractIds
+          : [],
         riskState: parsed.riskState ?? null,
         lastSavedAt: typeof parsed.lastSavedAt === 'number' ? parsed.lastSavedAt : Date.now(),
       };
     } catch {
+      try {
+        fs.renameSync(this.filePath, `${this.filePath}.corrupt.${Date.now()}`);
+      } catch {
+        // Ignore rename failure
+      }
       return getDefaultState();
     }
   }
@@ -95,6 +107,23 @@ export class EngineStore {
     this.state.usedClientOrderIds.push(clientOrderId);
     if (this.state.usedClientOrderIds.length > 2000) {
       this.state.usedClientOrderIds.splice(0, this.state.usedClientOrderIds.length - 2000);
+    }
+    this.saveToDisk();
+    return true;
+  }
+
+  hasClosedContractId(contractId: string): boolean {
+    return this.state.closedContractIds.includes(contractId);
+  }
+
+  /** Atomically marks a contract ID closed so PnL is accounted exactly once. */
+  markContractClosed(contractId: string): boolean {
+    if (this.hasClosedContractId(contractId)) {
+      return false;
+    }
+    this.state.closedContractIds.push(contractId);
+    if (this.state.closedContractIds.length > 2000) {
+      this.state.closedContractIds.splice(0, this.state.closedContractIds.length - 2000);
     }
     this.saveToDisk();
     return true;

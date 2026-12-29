@@ -39,6 +39,10 @@ export interface EngineEnvConfig {
   weights: EnsembleWeights;
 }
 
+export function isValidDerivAppId(value: string): boolean {
+  return /^[0-9]{1,12}$/.test(value.trim());
+}
+
 function parseNumber(val: string | undefined, fallback: number, min: number, max: number): number {
   if (val === undefined || val === '') return fallback;
   const parsed = Number(val);
@@ -47,10 +51,10 @@ function parseNumber(val: string | undefined, fallback: number, min: number, max
 }
 
 export function loadEngineConfig(): EngineEnvConfig {
-  const rawMode = (process.env.TRADING_MODE || 'demo').toLowerCase();
-  const allowLiveTrading = process.env.ALLOW_LIVE_TRADING === 'true';
-  // Hard safety gate: never default to live without explicit opt-in
-  const tradingMode: TradingMode = rawMode === 'live' && allowLiveTrading ? 'live' : 'demo';
+  // Demo-only safety lock: real-money trading is permanently disabled in this build
+  // regardless of TRADING_MODE or ALLOW_LIVE_TRADING env vars.
+  const tradingMode: TradingMode = 'demo';
+  const allowLiveTrading = false;
 
   const defaultSymbols = [
     'R_10',
@@ -76,12 +80,16 @@ export function loadEngineConfig(): EngineEnvConfig {
       : enabledSymbols[4] || enabledSymbols[0] || 'R_100';
 
   const rawWsUrl = process.env.DERIV_WS_URL || 'wss://ws.derivws.com/websockets/v3';
-  const derivWsUrl = rawWsUrl.startsWith('wss://') || rawWsUrl.startsWith('ws://')
-    ? rawWsUrl
-    : 'wss://ws.derivws.com/websockets/v3';
+  const derivWsUrl =
+    rawWsUrl.startsWith('wss://') || rawWsUrl.startsWith('ws://')
+      ? rawWsUrl
+      : 'wss://ws.derivws.com/websockets/v3';
+
+  const rawAppId = (process.env.DERIV_APP_ID || '1089').trim();
+  const derivAppId = isValidDerivAppId(rawAppId) ? rawAppId : '1089';
 
   return {
-    derivAppId: (process.env.DERIV_APP_ID || '1089').replace(/[^0-9]/g, '') || '1089',
+    derivAppId,
     derivWsUrl,
     derivApiToken: (process.env.DERIV_API_TOKEN || '').trim(),
     tradingMode,
@@ -117,7 +125,7 @@ export function loadEngineConfig(): EngineEnvConfig {
       minEnsembleScore: parseNumber(
         process.env.MIN_ENSEMBLE_SCORE,
         DEFAULT_RISK_CONFIG.minEnsembleScore,
-        60,
+        80,
         98
       ),
       maxHoldSeconds: parseNumber(

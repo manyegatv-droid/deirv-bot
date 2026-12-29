@@ -15,6 +15,37 @@ export type TradingMode = 'demo' | 'live';
 
 export type GrowthRate = 0.01 | 0.02 | 0.03 | 0.04 | 0.05;
 
+export type DemoVerificationStatus =
+  | 'unverified'
+  | 'verifying'
+  | 'verified_demo'
+  | 'rejected_live'
+  | 'no_token'
+  | 'failed';
+
+export type ExecutionStage =
+  | 'idle'
+  | 'analyzing'
+  | 'checking_proposals'
+  | 'validating'
+  | 'buying'
+  | 'monitoring'
+  | 'selling'
+  | 'skipped'
+  | 'uncertainty_halt'
+  | 'error';
+
+export interface ExecutionStatusSnapshot {
+  stage: ExecutionStage;
+  message: string;
+  proposalId: string | null;
+  growthRate: GrowthRate | null;
+  stake: number | null;
+  barrierSafetyScore: number | null;
+  contractId: string | null;
+  updatedAt: number;
+}
+
 export interface Tick {
   symbol: string;
   epoch: number; // Unix seconds
@@ -100,6 +131,7 @@ export interface AccumulatorQuote {
   growthRate: GrowthRate;
   stake: number;
   askPrice: number;
+  payout: number | null;
   currency: string;
   spot: number;
   highBarrier: number;
@@ -154,15 +186,19 @@ export interface OpenContractState {
   profitPct: number;
   tickCount: number;
   tickPassed: number;
+  maximumTicks: number | null;
   isValidToSell: boolean;
   isSold: boolean;
   status: 'open' | 'won' | 'lost' | 'sold' | 'unknown';
   entryTime: number;
   lastUpdateTime: number;
   sellUnavailableSince: number | null;
+  sellAttemptCount: number;
+  lastSellError: string | null;
   emergencyMonitoring: boolean;
   entryEnsembleScore: number;
   entryRegime: MarketRegime;
+  entryVolatility: number | null;
 }
 
 export type EarlySaleAction =
@@ -190,6 +226,9 @@ export interface EarlySaleDecision {
     minBarrierDistPct: number | null;
     approachSpeedRatio: number;
     remainingRewardVsRisk: number | null;
+    saleValue: number | null;
+    volatilityExpansionRatio: number | null;
+    adverseVelocityRatio: number;
   };
 }
 
@@ -210,6 +249,9 @@ export interface RiskSnapshot {
   tradingAllowed: boolean;
   emergencyShutdown: boolean;
   shutdownReason: string | null;
+  executionUncertain: boolean;
+  uncertaintyReason: string | null;
+  demoVerified: boolean;
   tradingMode: TradingMode;
   liveAuthorized: boolean;
   openContractsCount: number;
@@ -288,6 +330,7 @@ export interface EngineSnapshot {
   liveAuthorized: boolean;
   symbol: string;
   enabledSymbols: string[];
+  supportedGrowthRates: GrowthRate[];
   account: {
     connected: boolean;
     authorized: boolean;
@@ -296,6 +339,12 @@ export interface EngineSnapshot {
     balance: number;
     currency: string;
     hasToken: boolean;
+    demoVerificationStatus: DemoVerificationStatus;
+    demoVerifiedAt: number | null;
+    demoVerificationNote: string | null;
+    authConnectionStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+    authLastError: string | null;
+    authLastHeartbeatAt: number | null;
   };
   connection: {
     wsUrl: string;
@@ -303,7 +352,9 @@ export interface EngineSnapshot {
     status: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
     reconnectAttempts: number;
     lastError: string | null;
+    lastHeartbeatAt: number | null;
   };
+  execution: ExecutionStatusSnapshot;
   dataQuality: DataQualityReport;
   latestTick: Tick | null;
   recentTicks: Tick[];
