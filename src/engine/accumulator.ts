@@ -7,10 +7,37 @@ import type {
 import type { DerivProposalData } from './derivClient';
 import { absDeltas, clamp, mean, percentile, returns, stdDev } from './indicators';
 
+function parseNumericField(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : NaN;
+}
+
+function parsePercentageField(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/%$/, '').trim();
+    if (!cleaned) return null;
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
 /**
  * Parses and strictly validates a Deriv ACCU proposal response.
- * Rejects quotes with missing or malformed barriers, invalid spot, bad payout,
- * or ask price exceeding stake budget / available balance.
+ * Note on Deriv Accumulator (`ACCU`) proposals:
+ * - Deriv's Options API returns `payout: 0` because ACCU contracts compound
+ *   tick-by-tick by `growth_rate` up to `maximum_payout` / `maximum_ticks`
+ *   rather than quoting a fixed upfront payout.
+ * - Positive fixed `payout` values below `ask_price` and negative/malformed
+ *   payouts are still strictly rejected.
+ * - `contract_details.tick_size_barrier_percentage` is returned as a string
+ *   with a trailing `%` (e.g. `"0.06062%"`).
+ * Rejects quotes with missing or malformed barriers, invalid spot, bad payout
+ * or maximum_payout, or ask price exceeding stake budget / available balance.
  */
 export function parseAndValidateQuote(
   proposal: DerivProposalData,
@@ -21,57 +48,98 @@ export function parseAndValidateQuote(
   minStake: number | null = null,
   availableBalance: number | null = null
 ): AccumulatorQuote {
-  const errors: string[] = [];
+  const apiErrors: string[] = [];
+  const validationErrors: string[] = [];
   const details = proposal.contract_details;
+  const valParams = proposal.validation_params;
 
-  const spot = Number(proposal.spot);
-  const askPrice = Number(proposal.ask_price);
-  const payoutRaw = proposal.payout !== undefined ? Number(proposal.payout) : null;
-  const payout = payoutRaw !== null && Number.isFinite(payoutRaw) ? payoutRaw : null;
+  const spotParsed = parseNumericField(proposal.spot);
+  const spot = spotParsed !== null && Number.isFinite(spotParsed) ? spotParsed : NaN;
+  const askParsed = parseNumericField(proposal.ask_price);
+  const askPrice = askParsed !== null && Number.isFinite(askParsed) ? askParsed : NaN;
+
+  // ACCU proposals in Deriv's live Options API return `payout: 0` (no fixed upfront payout).
+  const payoutRaw = parseNumericField(proposal.payout);
+  let payout: number | null = null;
+  if (payoutRaw !== null) {
+    if (!Number.isFinite(payoutRaw) || payoutRaw < 0) {
+      apiErrors.push(`Malformed proposal payout value (${String(proposal.payout)})`);
+    } else if (payoutRaw > 0) {
+      payout = payoutRaw;
+    }
+  }
+
+  const maxPayoutRaw = parseNumericField(details?.maximum_payout ?? valParams?.max_payout);
+  let maximumPayout: number | null = null;
+  if (maxPayoutRaw !== null) {
+    if (!Number.isFinite(maxPayoutRaw) || maxPayoutRaw <= 0) {
+      apiErrors.push(
+        `Malformed proposal maximum_payout value (${String(details?.maximum_payout ?? valParams?.max_payout)})`
+      );
+    } else {
+      maximumPayout = maxPayoutRaw;
+    }
+  }
+
   const highRaw = details?.high_barrier ?? proposal.high_barrier;
   const lowRaw = details?.low_barrier ?? proposal.low_barrier;
-  const highBarrier = Number(highRaw);
-  const lowBarrier = Number(lowRaw);
+  const highParsed = parseNumericField(highRaw);
+  const lowParsed = parseNumericField(lowRaw);
+  const highBarrier = highParsed !== null && Number.isFinite(highParsed) ? highParsed : NaN;
+  const lowBarrier = lowParsed !== null && Number.isFinite(lowParsed) ? lowParsed : NaN;
 
   if (!proposal.id || typeof proposal.id !== 'string') {
-    errors.push('Missing proposal ID');
+    apiErrors.push('Missing proposal ID');
   }
   if (!Number.isFinite(spot) || spot <= 0) {
-    errors.push('Invalid proposal spot price');
+    apiErrors.push('Invalid proposal spot price');
   }
   if (!Number.isFinite(askPrice) || askPrice <= 0) {
-    errors.push('Invalid proposal ask price');
+    apiErrors.push('Invalid proposal ask price');
   }
-  if (payout !== null && payout < askPrice) {
-    errors.push(`Invalid proposal payout (${payout}) below ask price (${askPrice})`);
+  if (payout !== null && Number.isFinite(askPrice) && payout < askPrice) {
+    validationErrors.push(`Invalid proposal payout (${payout}) below ask price (${askPrice})`);
+  }
+  if (maximumPayout !== null && Number.isFinite(askPrice) && maximumPayout < askPrice) {
+    validationErrors.push(
+      `Invalid proposal maximum_payout (${maximumPayout}) below ask price (${askPrice})`
+    );
   }
   if (!Number.isFinite(highBarrier) || !Number.isFinite(lowBarrier)) {
-    errors.push('Missing ACCU high/low barriers in proposal response');
+    apiErrors.push('Missing ACCU high/low barriers in proposal response');
   } else if (highBarrier <= lowBarrier) {
-    errors.push('Invalid barrier geometry (high_barrier <= low_barrier)');
+    apiErrors.push('Invalid barrier geometry (high_barrier <= low_barrier)');
   } else if (Number.isFinite(spot) && (spot >= highBarrier || spot <= lowBarrier)) {
-    errors.push('Current spot is outside or touching quoted barriers');
+    validationErrors.push('Current spot is outside or touching quoted barriers');
   }
 
   if (Number.isFinite(askPrice) && askPrice > requestedStake * 1.05) {
-    errors.push(`Ask price (${askPrice}) exceeds requested stake budget (${requestedStake})`);
+    validationErrors.push(`Ask price (${askPrice}) exceeds requested stake budget (${requestedStake})`);
   }
 
   if (availableBalance !== null && Number.isFinite(askPrice) && askPrice > availableBalance) {
-    errors.push(`Ask price (${askPrice}) exceeds available account balance (${availableBalance})`);
+    validationErrors.push(`Ask price (${askPrice}) exceeds available account balance (${availableBalance})`);
   }
 
-  const maxStake =
-    details?.maximum_stake !== undefined && Number.isFinite(Number(details.maximum_stake))
-      ? Number(details.maximum_stake)
-      : null;
+  const maxStakeParsed = parseNumericField(details?.maximum_stake ?? valParams?.stake?.max);
+  const maxStake = maxStakeParsed !== null && Number.isFinite(maxStakeParsed) ? maxStakeParsed : null;
   if (maxStake !== null && requestedStake > maxStake) {
-    errors.push(`Requested stake (${requestedStake}) exceeds symbol maximum stake (${maxStake})`);
+    validationErrors.push(`Requested stake (${requestedStake}) exceeds symbol maximum stake (${maxStake})`);
   }
 
-  if (minStake !== null && requestedStake < minStake) {
-    errors.push(`Requested stake (${requestedStake}) below symbol minimum stake (${minStake})`);
+  const proposalMinStakeParsed = parseNumericField(details?.minimum_stake ?? valParams?.stake?.min);
+  const proposalMinStake =
+    proposalMinStakeParsed !== null && Number.isFinite(proposalMinStakeParsed) && proposalMinStakeParsed > 0
+      ? proposalMinStakeParsed
+      : null;
+  const effectiveMinStake = minStake ?? proposalMinStake;
+  if (effectiveMinStake !== null && requestedStake < effectiveMinStake) {
+    validationErrors.push(`Requested stake (${requestedStake}) below symbol minimum stake (${effectiveMinStake})`);
   }
+
+  const errors = [...apiErrors, ...validationErrors];
+  const errorKind: AccumulatorQuote['errorKind'] =
+    apiErrors.length > 0 ? 'api_response' : validationErrors.length > 0 ? 'validation' : 'none';
 
   const barrierWidth =
     Number.isFinite(highBarrier) && Number.isFinite(lowBarrier) && highBarrier > lowBarrier
@@ -85,11 +153,14 @@ export function parseAndValidateQuote(
 
   const barrierDistancePct = spot > 0 && halfDist > 0 ? (halfDist / spot) * 100 : 0;
 
-  const tickSizeBarrierPct =
-    details?.tick_size_barrier_percentage !== undefined &&
-    Number.isFinite(Number(details.tick_size_barrier_percentage))
-      ? Number(details.tick_size_barrier_percentage)
-      : null;
+  const tickSizeBarrierPct = parsePercentageField(details?.tick_size_barrier_percentage);
+
+  const maxTicksParsed = parseNumericField(details?.maximum_ticks ?? valParams?.max_ticks);
+  const maximumTicks = maxTicksParsed !== null && Number.isFinite(maxTicksParsed) ? maxTicksParsed : null;
+
+  const lastTickEpochParsed = parseNumericField(details?.last_tick_epoch);
+  const lastTickEpoch =
+    lastTickEpochParsed !== null && Number.isFinite(lastTickEpochParsed) ? lastTickEpochParsed : null;
 
   return {
     proposalId: proposal.id || '',
@@ -98,6 +169,7 @@ export function parseAndValidateQuote(
     stake: requestedStake,
     askPrice: Number.isFinite(askPrice) ? askPrice : 0,
     payout,
+    maximumPayout,
     currency,
     spot: Number.isFinite(spot) ? spot : 0,
     highBarrier: Number.isFinite(highBarrier) ? highBarrier : 0,
@@ -109,17 +181,12 @@ export function parseAndValidateQuote(
       ? details!.ticks_stayed_in.map(Number).filter(Number.isFinite)
       : null,
     maximumStake: maxStake,
-    maximumTicks:
-      details?.maximum_ticks !== undefined && Number.isFinite(Number(details.maximum_ticks))
-        ? Number(details.maximum_ticks)
-        : null,
-    minStake,
-    lastTickEpoch:
-      details?.last_tick_epoch !== undefined && Number.isFinite(Number(details.last_tick_epoch))
-        ? Number(details.last_tick_epoch)
-        : null,
+    maximumTicks,
+    minStake: effectiveMinStake,
+    lastTickEpoch,
     receivedAt: Date.now(),
     rawValid: errors.length === 0,
+    errorKind,
     validationErrors: errors,
   };
 }

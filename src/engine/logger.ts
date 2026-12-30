@@ -126,4 +126,4 @@ export class EngineLogger {
   }
 }
 
-const SENSITIVE_KEY_PATTERN = /(token|secret|password|authorization|apiKey|api_key|cookie|passcode)/i;
+const SENSITIVE_KEY_PATTERN = /(token|secret|password|authorization|apiKey|api_key|cookie|passcode|otp)/i;

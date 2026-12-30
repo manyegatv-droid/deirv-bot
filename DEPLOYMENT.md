@@ -1,48 +1,50 @@
-# APEX Accumulator Scalper AI — Deployment & Compliance Guide
+# APEX Accumulator 2.0 — Deployment & Security Guide
 
-## 1. Hosting Options (Honest Comparison)
+## 1. Production Architecture (Vercel + Railway, Node.js 22)
 
-### A. Free Local Demo Hosting (Recommended for Testing & Phase 1/2 Validation)
-- **Cost**: Free ($0/month).
-- **Command**:
-  ```bash
-  cp .env.example .env
-  npm install
-  npm run test
-  npm run build
-  npm run start
-  ```
-- **Pros**: Complete control over secrets, persistent `./data` directory, zero cloud sleep interruptions while your machine stays awake.
-- **Limitations**: Stops if your computer sleeps, loses power, or disconnects from the internet.
+- **Frontend:** Vercel (`https://deirv-bot.vercel.app/`) — static Vite SPA built from `dist/` (`vercel.json`).
+- **Backend & Trading Engine:** Railway (`Dockerfile` / `railway.json`) — Node.js 22 running Express + WebSocket hub + isolated DEMO/LIVE trading orchestrators.
+- **Persistent Storage:** Railway volume mounted at `/data` (`DATA_DIR=/data`). Stores `engine-state.json` (DEMO), `engine-state-live.json` (LIVE), stake settings, stake audit log, and engine logs.
+- **Note:** Do **not** deploy the trading backend to Render or sleeping free-tier hosts.
 
-### B. Free-Tier Cloud Hosting (Limited — NOT Suitable for 24/7 Live Execution)
-- Services with free tiers typically **sleep/suspend after inactivity** or have **ephemeral disks** that wipe `./data` on restart.
-- Do **NOT** rely on a sleeping free-tier web host for continuous automated trading or open Accumulator contract monitoring. Use free cloud previews solely for dashboard demos, read-only tick observation, and customer website previews.
+## 2. Repository & Branch
 
-### C. Reliable Always-On Execution Hosting (Production Path)
-- Run the included `Dockerfile` / `docker-compose.yml` on an always-on Linux VPS (e.g., Hetzner, DigitalOcean, Linode, or Oracle/AWS/GCP VM) with:
-  - Persistent volume mounted at `/data`.
-  - Strong random `SESSION_SECRET` (32+ chars) and `ENCRYPTION_KEY` (32+ chars) stored strictly in server environment variables (never committed).
-  - HTTPS reverse proxy (Caddy or Nginx with Let's Encrypt).
-  - Daily automated backup of `/data` (`POST /api/admin/backup` + off-server encrypted copy).
-  - Uptime monitoring and process auto-restart (`restart: unless-stopped`).
+- **GitHub Repository:** `manyegatv-droid/deirv-bot`
+- **Active Branch:** `github-vercel-test`
 
-## 2. Environment Security Checklist
-- Keep `TRADING_MODE=demo` and `ALLOW_LIVE_TRADING=false` until full demo verification and legal review are complete.
-- Never share `DERIV_API_TOKEN` across accounts. Customers connect their own least-privilege token via the encrypted vault (AES-256-GCM).
-- APEX **never** asks for or stores Deriv account passwords.
-- Set `SESSION_SECRET` and `ENCRYPTION_KEY` before production launch so sessions and encrypted vaults survive server restarts.
+## 3. Railway Backend Configuration
 
-## 3. Payment Provider Integration Notes
-- By default, `PAYMENT_PROVIDER_MODE=manual_invoice` creates pending subscription invoices (`INV-...`) that an admin activates after verifying payment.
-- Before accepting automated online payments in Kenya or globally, wire a supported provider (e.g., **M-Pesa Daraja API**, **Flutterwave**, **Paystack**, or **Stripe**) server-side using webhook HMAC verification.
+- **Runtime:** Node.js 22 (`FROM node:22-slim` in `Dockerfile`).
+- **Start Command:** `npm run start` (`tsx server.ts`).
+- **Healthcheck Path:** `/api/health` (readiness check: `/api/health/ready`).
+- **Persistent Volume:** Mount volume at `/data`.
+- **Required Environment Variables (Railway ONLY — never on Vercel, never committed):**
+  - `NODE_ENV=production`
+  - `PORT=3000` (or Railway-assigned `$PORT`)
+  - `DATA_DIR=/data`
+  - `ALLOWED_ORIGINS=https://deirv-bot.vercel.app`
+  - `TRADING_MODE=demo`
+  - `ALLOW_LIVE_TRADING=false`
+  - `AUTO_START_DEMO_TRADING=false`
+  - `DERIV_APP_ID=<your-deriv-app-id>`
+  - `DERIV_DEMO_API_TOKEN=<your-deriv-demo-token>`
+  - `SESSION_SECRET=<32+-char-random-secret>`
+  - `ENCRYPTION_KEY=<32+-char-random-secret>`
+  - Optional: `REQUIRE_ADMIN_AUTH=false`, `DERIV_LIVE_API_TOKEN=` (leave unset while testing DEMO), `LIVE_TEST_KEY=`
 
-## 4. Legal, Financial & Kenya Compliance Review (Before Commercial Launch)
-1. **Risk Warnings & No Profit Guarantees**: Derivatives / Deriv Accumulator contracts carry high risk and can lose 100% of stake on a barrier breach if early selling fails or is unavailable. Software licensing never guarantees trading profits.
-2. **Kenya Data Protection Act, 2019 (ODPC)**:
-   - Register as a Data Controller / Data Processor with the Office of the Data Protection Commissioner (ODPC) if required by processing volume.
-   - Maintain lawful basis and explicit consent timestamps (`POST /api/customer/consent`).
-   - Encrypt sensitive credentials at rest (AES-256-GCM), support data deletion/token revocation, and maintain breach-notification procedures.
-3. **Financial Services / CMA Review**:
-   - Consult qualified Kenyan legal counsel to confirm whether offering automated trading software vs. managed trading signals triggers licensing requirements under the Capital Markets Authority (CMA) or Central Bank of Kenya rules.
-   - Publish clear Terms of Service, Privacy Policy, Refund Policy, and Risk Disclosure notices before onboarding paying customers.
+## 4. Vercel Frontend Configuration
+
+- **Framework Preset:** Vite
+- **Build Command:** `npm run build`
+- **Output Directory:** `dist`
+- **Public Environment Variables (non-secret URLs ONLY):**
+  - `VITE_API_BASE_URL=https://<your-railway-domain>.up.railway.app`
+  - `VITE_WS_URL=wss://<your-railway-domain>.up.railway.app/ws`
+- **Never** add `DERIV_DEMO_API_TOKEN`, `DERIV_LIVE_API_TOKEN`, `SESSION_SECRET`, or `ENCRYPTION_KEY` to Vercel.
+
+## 5. Strict Safety Rules
+
+- Keep `ALLOW_LIVE_TRADING=false` during deployment testing.
+- Keep `AUTO_START_DEMO_TRADING=false` so automation always starts paused.
+- Verify `/api/health`, `/api/health/ready`, `/api/state`, `/api/settings/stake?mode=demo`, and WebSocket streaming before manually enabling DEMO automation.
+- Run DEMO and LIVE with strictly separated stakes, risk counters, and store files (`engine-state.json` vs `engine-state-live.json`).

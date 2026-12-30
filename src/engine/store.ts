@@ -1,6 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { OpenContractState, TradeRecord } from '../shared/types';
+import type {
+  OpenContractState,
+  PendingSellRecord,
+  StakeAuditEntry,
+  StakeSettings,
+  TradeRecord,
+} from '../shared/types';
 
 export interface PersistedRiskState {
   dailyKey: string;
@@ -16,12 +22,23 @@ export interface PersistedRiskState {
   uncertaintyReason?: string | null;
 }
 
+export interface PersistedClosedRecord {
+  contractId: string;
+  settledBy: 'confirmed_sell' | 'deriv_settlement';
+  profit: number;
+  closedAt: number;
+}
+
 export interface PersistedEngineState {
   trades: TradeRecord[];
   openContract: OpenContractState | null;
+  pendingSell: PendingSellRecord | null;
   usedClientOrderIds: string[];
   closedContractIds: string[];
+  closedContractRecords?: PersistedClosedRecord[];
   riskState: PersistedRiskState | null;
+  stakeSettings?: StakeSettings | null;
+  stakeAuditLog?: StakeAuditEntry[];
   lastSavedAt: number;
 }
 
@@ -29,9 +46,13 @@ function getDefaultState(): PersistedEngineState {
   return {
     trades: [],
     openContract: null,
+    pendingSell: null,
     usedClientOrderIds: [],
     closedContractIds: [],
+    closedContractRecords: [],
     riskState: null,
+    stakeSettings: null,
+    stakeAuditLog: [],
     lastSavedAt: Date.now(),
   };
 }
@@ -65,13 +86,19 @@ export class EngineStore {
       return {
         trades: Array.isArray(parsed.trades) ? parsed.trades : [],
         openContract: parsed.openContract ?? null,
+        pendingSell: parsed.pendingSell ?? null,
         usedClientOrderIds: Array.isArray(parsed.usedClientOrderIds)
           ? parsed.usedClientOrderIds
           : [],
         closedContractIds: Array.isArray(parsed.closedContractIds)
           ? parsed.closedContractIds
           : [],
+        closedContractRecords: Array.isArray(parsed.closedContractRecords)
+          ? parsed.closedContractRecords
+          : [],
         riskState: parsed.riskState ?? null,
+        stakeSettings: parsed.stakeSettings ?? null,
+        stakeAuditLog: Array.isArray(parsed.stakeAuditLog) ? parsed.stakeAuditLog : [],
         lastSavedAt: typeof parsed.lastSavedAt === 'number' ? parsed.lastSavedAt : Date.now(),
       };
     } catch {
@@ -134,6 +161,33 @@ export class EngineStore {
     this.saveToDisk();
   }
 
+  getPendingSell(): PendingSellRecord | null {
+    return this.state.pendingSell ?? null;
+  }
+
+  setPendingSell(record: PendingSellRecord | null): void {
+    this.state.pendingSell = record;
+    this.saveToDisk();
+  }
+
+  recordClosedContractMeta(meta: PersistedClosedRecord): void {
+    if (!Array.isArray(this.state.closedContractRecords)) {
+      this.state.closedContractRecords = [];
+    }
+    const existingIdx = this.state.closedContractRecords.findIndex(
+      (r) => r.contractId === meta.contractId
+    );
+    if (existingIdx >= 0) {
+      this.state.closedContractRecords[existingIdx] = meta;
+    } else {
+      this.state.closedContractRecords.push(meta);
+    }
+    if (this.state.closedContractRecords.length > 2000) {
+      this.state.closedContractRecords.splice(0, this.state.closedContractRecords.length - 2000);
+    }
+    this.saveToDisk();
+  }
+
   upsertTrade(trade: TradeRecord): void {
     const idx = this.state.trades.findIndex((t) => t.id === trade.id || t.contractId === trade.contractId);
     if (idx >= 0) {
@@ -149,6 +203,31 @@ export class EngineStore {
 
   setRiskState(riskState: PersistedRiskState): void {
     this.state.riskState = riskState;
+    this.saveToDisk();
+  }
+
+  getStakeSettings(): StakeSettings | null {
+    return this.state.stakeSettings ?? null;
+  }
+
+  setStakeSettings(settings: StakeSettings): void {
+    this.state.stakeSettings = { ...settings };
+    this.saveToDisk();
+  }
+
+  getStakeAuditLog(limit = 50): StakeAuditEntry[] {
+    const log = Array.isArray(this.state.stakeAuditLog) ? this.state.stakeAuditLog : [];
+    return log.slice(-Math.max(1, Math.min(200, limit))).reverse();
+  }
+
+  appendStakeAudit(entry: StakeAuditEntry): void {
+    if (!Array.isArray(this.state.stakeAuditLog)) {
+      this.state.stakeAuditLog = [];
+    }
+    this.state.stakeAuditLog.push(entry);
+    if (this.state.stakeAuditLog.length > 200) {
+      this.state.stakeAuditLog.splice(0, this.state.stakeAuditLog.length - 200);
+    }
     this.saveToDisk();
   }
 

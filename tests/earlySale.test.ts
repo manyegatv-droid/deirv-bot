@@ -150,3 +150,100 @@ test('returns CLOSE_AT_TIME_LIMIT when approaching maximum contract ticks', () =
   assert.equal(d.action, 'CLOSE_AT_TIME_LIMIT');
   assert.ok(d.reasons.some((r) => r.includes('max ticks')));
 });
+
+test('does NOT trigger SELL_FOR_PROFIT when no actual Deriv bidPrice offer is available', () => {
+  const d = evaluateEarlySale({
+    contract: makeContract({ bidPrice: null, profit: 1.5, profitPct: 15 }),
+    ensemble: null,
+    dataQuality: healthyData,
+    barrierApproachSpeed: 0.05,
+    riskConfig: DEFAULT_RISK_CONFIG,
+  });
+  assert.equal(d.action, 'HOLD');
+  assert.equal(d.shouldSell, false);
+  assert.equal(d.metrics.actualOfferAvailable, false);
+});
+
+test('deducts estimatedExitCost and blocks profit exit when netProfit is non-positive', () => {
+  const d = evaluateEarlySale({
+    contract: makeContract({ bidPrice: 11.2, profit: 1.2, profitPct: 12 }),
+    ensemble: null,
+    dataQuality: healthyData,
+    barrierApproachSpeed: 0.05,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    estimatedExitCost: 1.3,
+  });
+  assert.equal(d.metrics.netProfit, -0.1);
+  assert.equal(d.shouldSell, false);
+  assert.equal(d.action, 'HOLD');
+});
+
+test('triggers adaptive small-profit scalp exit (+6%) when approach speed or volatility rises', () => {
+  const d = evaluateEarlySale({
+    contract: makeContract({ bidPrice: 10.65, profit: 0.65, profitPct: 6.5 }),
+    ensemble: null,
+    dataQuality: healthyData,
+    barrierApproachSpeed: 0.9,
+    riskConfig: DEFAULT_RISK_CONFIG,
+  });
+  assert.equal(d.action, 'SELL_FOR_PROFIT');
+  assert.equal(d.shouldSell, true);
+  assert.equal(d.canSellNow, true);
+  assert.ok((d.metrics.netProfit ?? 0) > 0);
+  assert.equal(d.metrics.approachSpeedRatio, 0.45);
+});
+
+test('triggers adaptive small-profit scalp exit (+4%) when ensemble softens after 4+ ticks and 10s+', () => {
+  const now = Date.now();
+  const d = evaluateEarlySale({
+    contract: makeContract({
+      bidPrice: 10.45,
+      profit: 0.45,
+      profitPct: 4.5,
+      tickPassed: 5,
+      entryTime: now - 15000,
+      entryEnsembleScore: 86,
+    }),
+    ensemble: {
+      timestamp: now,
+      symbol: 'R_100',
+      regime: 'ranging_calm',
+      score: 72,
+      minRequiredScore: 80,
+      eligible: false,
+      blockedBy: [],
+      componentScores: {
+        barrier_safety: 72,
+        volatility_suitability: 72,
+        momentum_tick_pressure: 72,
+        mtf_alignment: 72,
+        market_structure: 72,
+        breakout_pullback: 72,
+        reversal_exhaustion: 72,
+      },
+      weights: {
+        barrier_safety: 20,
+        volatility_suitability: 15,
+        momentum_tick_pressure: 15,
+        mtf_alignment: 15,
+        market_structure: 15,
+        breakout_pullback: 10,
+        reversal_exhaustion: 10,
+      },
+      agreeingStrategies: [],
+      avoidingStrategies: [],
+      blockingStrategies: [],
+      strategies: [],
+      disclaimer: '',
+    },
+    dataQuality: healthyData,
+    barrierApproachSpeed: 0.05,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    nowMs: now,
+  });
+  assert.equal(d.action, 'SELL_FOR_PROFIT');
+  assert.equal(d.shouldSell, true);
+  assert.equal(d.canSellNow, true);
+  assert.ok((d.metrics.netProfit ?? 0) > 0);
+});
+

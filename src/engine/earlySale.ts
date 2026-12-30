@@ -28,6 +28,7 @@ export function evaluateEarlySale(params: {
   barrierApproachSpeed: number; // abs price units / sec
   riskConfig: RiskConfig;
   recentTicks?: Tick[];
+  estimatedExitCost?: number;
   nowMs?: number;
 }): EarlySaleDecision {
   const {
@@ -37,17 +38,23 @@ export function evaluateEarlySale(params: {
     barrierApproachSpeed,
     riskConfig,
     recentTicks = [],
+    estimatedExitCost = 0,
     nowMs = Date.now(),
   } = params;
 
   const heldSeconds = Math.max(0, (nowMs - contract.entryTime) / 1000);
-  const saleValue = contract.bidPrice !== null && Number.isFinite(contract.bidPrice)
-    ? contract.bidPrice
-    : null;
-  const effectiveProfit =
-    saleValue !== null && contract.buyPrice > 0 ? saleValue - contract.buyPrice : contract.profit;
-  const profit = contract.profit;
-  const profitPct = contract.buyPrice > 0 ? effectiveProfit / contract.buyPrice : 0;
+  const saleValue =
+    contract.bidPrice !== null && Number.isFinite(contract.bidPrice) && contract.bidPrice >= 0
+      ? contract.bidPrice
+      : null;
+  const actualOfferAvailable = saleValue !== null && contract.isValidToSell && !contract.isSold;
+  const exitCost = Math.max(0, Number.isFinite(estimatedExitCost) ? estimatedExitCost : 0);
+  const netProfit =
+    saleValue !== null && contract.buyPrice > 0
+      ? Math.round((saleValue - contract.buyPrice - exitCost) * 100) / 100
+      : Math.round((contract.profit - exitCost) * 100) / 100;
+  const effectiveProfit = netProfit;
+  const profitPct = contract.buyPrice > 0 ? netProfit / contract.buyPrice : 0;
 
   let upperDistPct: number | null = null;
   let lowerDistPct: number | null = null;
@@ -116,12 +123,16 @@ export function evaluateEarlySale(params: {
     urgency = 'critical';
     reasons.push('Volatile spike regime detected while holding open Accumulator');
   }
-  // 2. Profit target hit (conservative early exit)
-  else if (profitPct >= riskConfig.takeProfitPct) {
+  // 2. Profit target hit — ONLY when Deriv actually offers a sell price achieving net profit target
+  else if (
+    actualOfferAvailable &&
+    netProfit > 0 &&
+    profitPct >= riskConfig.takeProfitPct
+  ) {
     action = 'SELL_FOR_PROFIT';
     urgency = 'high';
     reasons.push(
-      `Profit target reached (${(profitPct * 100).toFixed(2)}% >= ${(riskConfig.takeProfitPct * 100).toFixed(2)}%) — securing gain`
+      `Real sell offer ${saleValue!.toFixed(2)} ${contract.currency} reaches net target (+${netProfit.toFixed(2)}, ${(profitPct * 100).toFixed(2)}% >= ${(riskConfig.takeProfitPct * 100).toFixed(2)}%) — securing gain`
     );
   }
   // 3. Barrier proximity & fast approach speed
@@ -181,20 +192,57 @@ export function evaluateEarlySale(params: {
         : `Ensemble score deteriorated (${ensemble.score} vs entry ${contract.entryEnsembleScore})`
     );
   }
-  // 9. Lock in modest gain when remaining reward vs full risk becomes poor
+  // 9. Lock in modest REAL offered gain when remaining reward vs full risk becomes poor
   else if (
+    actualOfferAvailable &&
+    netProfit > 0 &&
     profitPct >= riskConfig.takeProfitPct * 0.65 &&
-    (approachSpeedRatio >= 0.55 ||
-      adverseVelocityRatio >= 0.3 ||
-      (remainingRewardVsRisk !== null && remainingRewardVsRisk < 0.03))
+    (approachSpeedRatio >= 0.5 ||
+      adverseVelocityRatio >= 0.25 ||
+      (volatilityExpansionRatio !== null && volatilityExpansionRatio >= 1.35) ||
+      (remainingRewardVsRisk !== null && remainingRewardVsRisk < 0.04))
   ) {
     action = 'SELL_FOR_PROFIT';
     urgency = 'medium';
     reasons.push(
-      `Locking in ${(profitPct * 100).toFixed(2)}% gain as remaining reward/risk tightened`
+      `Locking in real offered gain (+${netProfit.toFixed(2)}, ${(profitPct * 100).toFixed(2)}%) as remaining reward/risk tightened`
+    );
+  }
+  // 10. Adaptive small-profit scalp capture when a real positive offer exists and market conditions soften
+  else if (
+    actualOfferAvailable &&
+    netProfit > 0 &&
+    profitPct >= Math.min(riskConfig.takeProfitPct * 0.5, 0.06) &&
+    ((approachSpeedRatio >= 0.4 || adverseVelocityRatio >= 0.25) ||
+      (volatilityExpansionRatio !== null && volatilityExpansionRatio >= 1.35))
+  ) {
+    action = 'SELL_FOR_PROFIT';
+    urgency = 'medium';
+    reasons.push(
+      `Scalp exit on real offer ${saleValue!.toFixed(2)} (+${netProfit.toFixed(2)}, ${(profitPct * 100).toFixed(2)}%) as barrier risk rose`
+    );
+  }
+  // 11. Small-profit capture when held past initial ticks and entry ensemble alignment softens
+  else if (
+    actualOfferAvailable &&
+    netProfit > 0 &&
+    profitPct >= 0.04 &&
+    contract.tickPassed >= 4 &&
+    heldSeconds >= 10 &&
+    ensemble !== null &&
+    ensemble.score < contract.entryEnsembleScore - 10
+  ) {
+    action = 'SELL_FOR_PROFIT';
+    urgency = 'medium';
+    reasons.push(
+      `Scalp exit securing real offered gain (+${netProfit.toFixed(2)}, ${(profitPct * 100).toFixed(2)}%) as ensemble score eased (${ensemble.score.toFixed(1)} vs ${contract.entryEnsembleScore.toFixed(1)})`
     );
   } else {
-    reasons.push('Contract remains within safe barrier corridor and risk bounds — holding');
+    reasons.push(
+      saleValue === null
+        ? 'Contract open — awaiting live Deriv sell offer within safe barrier corridor'
+        : 'Contract remains within safe barrier corridor and risk bounds — holding'
+    );
   }
 
   const shouldSell = action !== 'HOLD';
@@ -215,6 +263,10 @@ export function evaluateEarlySale(params: {
     metrics: {
       profit: effectiveProfit,
       profitPct: Math.round(profitPct * 10000) / 100,
+      netProfit,
+      netProfitPct: Math.round(profitPct * 10000) / 100,
+      estimatedExitCost: exitCost,
+      actualOfferAvailable,
       heldSeconds: Math.round(heldSeconds * 10) / 10,
       upperDistPct: upperDistPct !== null ? Math.round(upperDistPct * 10000) / 10000 : null,
       lowerDistPct: lowerDistPct !== null ? Math.round(lowerDistPct * 10000) / 10000 : null,

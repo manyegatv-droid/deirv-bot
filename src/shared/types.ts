@@ -138,6 +138,7 @@ export interface AccumulatorQuote {
   stake: number;
   askPrice: number;
   payout: number | null;
+  maximumPayout?: number | null;
   currency: string;
   spot: number;
   highBarrier: number;
@@ -152,6 +153,7 @@ export interface AccumulatorQuote {
   lastTickEpoch: number | null;
   receivedAt: number;
   rawValid: boolean;
+  errorKind?: 'none' | 'api_response' | 'validation';
   validationErrors: string[];
 }
 
@@ -174,6 +176,29 @@ export interface AccumulatorEvaluation {
   shortTermVolatility: number; // Std dev of tick returns
   eligible: boolean;
   rejectionReason: string | null;
+}
+
+export type ContractLifecycleState =
+  | 'ACTIVE'
+  | 'SELL_EVALUATION'
+  | 'SELL_SIGNALLED'
+  | 'SELL_PENDING'
+  | 'SELL_CONFIRMED'
+  | 'SELL_REJECTED'
+  | 'SELL_TIMED_OUT'
+  | 'CLOSED'
+  | 'SETTLED'
+  | 'RECONCILED';
+
+export interface PendingSellRecord {
+  contractId: string;
+  sellRequestId: string;
+  action: EarlySaleAction;
+  reasons: string[];
+  requestedAt: number;
+  status: 'SELL_PENDING' | 'SELL_TIMED_OUT' | 'AWAITING_RECONCILIATION';
+  lastError: string | null;
+  lastErrorCode: string | null;
 }
 
 export interface OpenContractState {
@@ -205,6 +230,23 @@ export interface OpenContractState {
   entryEnsembleScore: number;
   entryRegime: MarketRegime;
   entryVolatility: number | null;
+  lifecycleState?: ContractLifecycleState;
+  sellSignalledAt?: number | null;
+  sellRequestId?: string | null;
+  sellRequestedAt?: number | null;
+  sellTransactionId?: string | null;
+  sellResponseAt?: number | null;
+  sellErrorCode?: string | null;
+  sellSoldFor?: number | null;
+  awaitingReconciliation?: boolean;
+  reconciledAt?: number | null;
+  // APEX 2.0 Strategy Intelligence metadata (optional for backward compatibility)
+  strategyVersion?: string;
+  entryScore?: number | null;
+  entryDirection?: BarrierDirection;
+  entryAdaptiveRegime?: AdaptiveRegime;
+  entryMovementDirection?: BarrierMovementDirection;
+  entryComponents?: StrategyScoreComponents | null;
 }
 
 export type EarlySaleAction =
@@ -226,6 +268,10 @@ export interface EarlySaleDecision {
   metrics: {
     profit: number;
     profitPct: number;
+    netProfit?: number;
+    netProfitPct?: number;
+    estimatedExitCost?: number;
+    actualOfferAvailable?: boolean;
     heldSeconds: number;
     upperDistPct: number | null;
     lowerDistPct: number | null;
@@ -235,7 +281,387 @@ export interface EarlySaleDecision {
     saleValue: number | null;
     volatilityExpansionRatio: number | null;
     adverseVelocityRatio: number;
+    approachDirection?: BarrierMovementDirection;
   };
+}
+
+export type ContractActivityStatus =
+  | 'barrier_touch'
+  | 'barrier_breach'
+  | 'proposal_valid'
+  | 'proposal_rejected'
+  | 'proposal_error'
+  | 'buy_pending'
+  | 'buy_confirmed'
+  | 'buy_failed'
+  | 'sell_evaluated'
+  | 'early_sale_signal'
+  | 'sell_pending'
+  | 'sell_confirmed'
+  | 'sell_rejected'
+  | 'sell_timed_out'
+  | 'sell_failed'
+  | 'settled'
+  | 'reconciliation_required'
+  | 'reconciled'
+  | 'closed';
+
+export interface ContractActivityItem {
+  id: string;
+  timestamp: number;
+  mode: TradingMode;
+  status: ContractActivityStatus;
+  symbol: string;
+  contractId: string | null;
+  proposalId: string | null;
+  clientOrderId: string | null;
+  growthRate: GrowthRate | null;
+  stake: number | null;
+  entryPrice: number | null;
+  sellPrice: number | null;
+  unrealisedPnl: number | null;
+  realisedPnl: number | null;
+  currency: string;
+  durationSec: number | null;
+  barrierDistancePct: number | null;
+  momentumRatio: number | null;
+  reason: string;
+  source: 'deriv_api' | 'engine';
+}
+
+export interface ContractActivitySummary {
+  proposalsEvaluated: number;
+  proposalsValid: number;
+  proposalsRejected: number;
+  pendingBuys: number;
+  confirmedBuys: number;
+  activeContracts: number;
+  earlySaleSignals: number;
+  pendingSells: number;
+  confirmedSales: number;
+  rejectedSells: number;
+  timedOutSells: number;
+  settledContracts: number;
+  awaitingReconciliation: number;
+  closedContracts: number;
+  realisedPnl: number;
+}
+
+export interface LatencyMetrics {
+  tickToSignalMs: number | null;
+  signalToProposalMs: number | null;
+  proposalToBuyMs: number | null;
+  tickToExitDecisionMs: number | null;
+  exitDecisionToConfirmedSaleMs: number | null;
+  lastEvalCycleMs: number | null;
+  avgEvalCycleMs: number | null;
+  evalCount: number;
+  proposalRequestsTotal: number;
+  proposalRequestsSkipped: number;
+  updatedAt: number;
+}
+
+export type BarrierDirection = 'upper' | 'lower' | 'none';
+
+export type BarrierMovementDirection = 'approaching' | 'moving_away' | 'sideways';
+
+export type AdaptiveRegime = 'trending' | 'ranging' | 'unstable';
+
+export type VolatilityState = 'contracting' | 'normal' | 'expanding' | 'spike';
+
+export type StrategyDecision = 'BUY_CANDIDATE' | 'WAIT' | 'REJECTED';
+
+export interface StrategyScoreComponents {
+  barrierSafety: number; // 0..100
+  momentumQuality: number; // 0..100
+  volatilitySuitability: number; // 0..100
+  regimeSuitability: number; // 0..100
+  priceStability: number; // 0..100
+  proposalQuality: number; // 0..100
+}
+
+export interface HardFilterResult {
+  id:
+    | 'feed_health'
+    | 'barrier_safety'
+    | 'volatility_limit'
+    | 'adverse_acceleration'
+    | 'conflicting_signals'
+    | 'proposal_validity'
+    | 'contract_economics'
+    | 'position_limit'
+    | 'risk_limits'
+    | 'reconciliation_health';
+  label: string;
+  passed: boolean;
+  reason: string;
+  severity: 'critical' | 'warning';
+}
+
+export interface StrategyDecisionEvent {
+  id: string;
+  timestamp: number;
+  mode: TradingMode;
+  symbol: string;
+  decision: StrategyDecision;
+  score: number;
+  regime: AdaptiveRegime;
+  direction: BarrierDirection;
+  movementDirection: BarrierMovementDirection;
+  corridorPositionPct: number | null;
+  hardBlockCount: number;
+  primaryReason: string;
+  strategyVersion: string;
+}
+
+export interface StrategyIntelligenceSnapshot {
+  strategyVersion: string;
+  evaluatedAt: number;
+  symbol: string;
+  decision: StrategyDecision;
+  entryScore: number; // 0..100 entry quality score — NOT a win probability
+  minEntryScore: number;
+  scoreDisclaimer: string;
+  weights: StrategyScoreComponents;
+  components: StrategyScoreComponents;
+  adaptiveRegime: AdaptiveRegime;
+  regimeDetails: {
+    autocorrelationLag1: number;
+    directionalConsistency: number;
+    driftPct: number;
+    reason: string;
+  };
+  momentum: {
+    shortMomentum: number;
+    acceleration: number;
+    tickVelocity: number;
+    directionalConsistency: number;
+    movementDirection: BarrierMovementDirection;
+  };
+  volatility: {
+    shortTerm: number;
+    baseline: number;
+    expansionRatio: number;
+    state: VolatilityState;
+  };
+  barriers: {
+    spot: number | null;
+    highBarrier: number | null;
+    lowBarrier: number | null;
+    distToUpperAbs: number | null;
+    distToLowerAbs: number | null;
+    minBarrierDistPct: number | null;
+    corridorPositionPct: number | null;
+    nearestBarrier: BarrierDirection;
+    recentApproaches: number;
+    recentBreaches: number;
+  };
+  previousTradeContext: {
+    recentClosedCount: number;
+    recentWins: number;
+    recentLosses: number;
+    recentConsecutiveLosses: number;
+    avgHoldSec: number | null;
+    lastOutcome: string | null;
+    lastRegime: string | null;
+  };
+  hardFilters: HardFilterResult[];
+  hardRejections: HardFilterResult[];
+  reasons: string[];
+  decisionHistory: StrategyDecisionEvent[];
+}
+
+export interface StrategyVersionRecord {
+  version: string;
+  label: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  netPnl: number;
+  expectancy: number;
+  profitFactor: number | null;
+  maxDrawdown: number;
+}
+
+export interface EquityPoint {
+  index: number;
+  timestamp: number;
+  contractId: string;
+  pnl: number;
+  cumulativePnl: number;
+  equity: number;
+  drawdown: number;
+}
+
+export interface DailyPnlPoint {
+  date: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  netPnl: number;
+}
+
+export interface DistributionBucket {
+  label: string;
+  count: number;
+  min: number;
+  max: number;
+}
+
+export interface SegmentPerformance {
+  key: string;
+  label: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  netPnl: number;
+  avgPnl: number;
+  expectancy: number;
+}
+
+export interface WalkForwardSplitStats {
+  trades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  netPnl: number;
+  expectancy: number;
+  profitFactor: number | null;
+  maxDrawdown: number;
+}
+
+export interface WalkForwardResult {
+  eligible: boolean;
+  reason: string;
+  splitRatio: number;
+  inSample: WalkForwardSplitStats;
+  outOfSample: WalkForwardSplitStats;
+  degradationPct: number | null;
+  leakageCheckPassed: boolean;
+  note: string;
+}
+
+export interface BarrierInsightReport {
+  upperVsLower: SegmentPerformance[];
+  volatilityBreachBuckets: Array<{
+    bucket: string;
+    trades: number;
+    breaches: number;
+    breachRatePct: number;
+    netPnl: number;
+  }>;
+  poorExitConditions: Array<{
+    exitAction: string;
+    trades: number;
+    losses: number;
+    avgPnl: number;
+    netPnl: number;
+  }>;
+  lossRegimes: SegmentPerformance[];
+  sampleGuardActive: boolean;
+  minSampleForTuning: number;
+  note: string;
+}
+
+export interface AnalyticsBundle {
+  mode: TradingMode;
+  generatedAt: number;
+  totalClosedTrades: number;
+  wins: number;
+  losses: number;
+  breakeven: number;
+  winRatePct: number;
+  netPnl: number;
+  avgWin: number;
+  avgLoss: number;
+  expectancy: number;
+  profitFactor: number | null;
+  maxDrawdown: number;
+  maxDrawdownPct: number;
+  maxConsecutiveLosses: number;
+  currentConsecutiveLosses: number;
+  avgHoldDurationSec: number;
+  startingBalanceRef: number;
+  equityCurve: EquityPoint[];
+  dailyPnl: DailyPnlPoint[];
+  pnlDistribution: DistributionBucket[];
+  byRegime: SegmentPerformance[];
+  byDirection: SegmentPerformance[];
+  byStrategyVersion: StrategyVersionRecord[];
+  walkForward: WalkForwardResult;
+  insights: BarrierInsightReport;
+  disclaimer: string;
+}
+
+export type BarrierEntryState =
+  | 'no_reference'
+  | 'inside_neutral'
+  | 'entry_zone_upper'
+  | 'entry_zone_lower'
+  | 'too_close_to_barrier'
+  | 'breached_upper'
+  | 'breached_lower';
+
+export interface BarrierScalperConfig {
+  growthRate: GrowthRate;
+  /** Fraction (0..100) of half-corridor measured inward from barrier that defines the entry zone */
+  entryZonePct: number;
+  /** Minimum fraction (0..100) of half-corridor kept away from barrier to avoid buying on a breach */
+  minBreachBufferPct: number;
+  /** Minimum net profit fraction (e.g., 0.01 = 1%) to allow risk-adjusted early profit scalp */
+  minScalpNetProfitPct: number;
+  /** Fraction (0..100) of half-corridor from barrier below which positive profit is locked in immediately */
+  exitBarrierProximityPct: number;
+  /** How often (ms) open contract sell offers are evaluated */
+  exitIntervalMs: number;
+  /** Estimated exit cost / spread allowance deducted from sell_price - buy_price */
+  estimatedExitCost: number;
+  /** How long (ms) a reference barrier quote stays usable before refreshing */
+  referenceRefreshMs: number;
+}
+
+export interface BarrierReference {
+  symbol: string;
+  growthRate: GrowthRate;
+  proposalId: string | null;
+  referenceSpot: number;
+  highBarrier: number;
+  lowBarrier: number;
+  halfCorridorAbs: number;
+  barrierDistancePct: number;
+  maximumTicks: number | null;
+  fetchedAt: number;
+  source: 'deriv_public' | 'deriv_auth';
+}
+
+export interface BarrierEvaluation {
+  state: BarrierEntryState;
+  direction: BarrierDirection;
+  shouldAttemptEntry: boolean;
+  isBreached: boolean;
+  spot: number;
+  highBarrier: number | null;
+  lowBarrier: number | null;
+  distToUpperAbs: number | null;
+  distToLowerAbs: number | null;
+  minBarrierDistAbs: number | null;
+  minBarrierDistPct: number | null;
+  /** 0% = touching barrier, 100% = dead center of corridor */
+  corridorPositionPct: number | null;
+  approachSpeed: number;
+  approachSpeedRatio: number;
+  reason: string;
+}
+
+export interface BarrierScalperSnapshot {
+  engineMode: 'barrier_scalper';
+  config: BarrierScalperConfig;
+  reference: BarrierReference | null;
+  evaluation: BarrierEvaluation | null;
+  lastSellEvaluationAt: number | null;
+  lastSellEvaluationReason: string | null;
 }
 
 export interface RiskConfig {
@@ -249,6 +675,30 @@ export interface RiskConfig {
   maxTickStaleMs: number;
   takeProfitPct: number; // e.g., 0.12 (12% of stake)
   minBarrierSafetyScore: number; // e.g., 70
+}
+
+export type StakeMode = 'auto_pct' | 'manual';
+
+export interface StakeSettings {
+  mode: TradingMode;
+  stakeMode: StakeMode;
+  manualStake: number | null;
+  updatedAt: number | null;
+}
+
+export interface StakeAuditEntry {
+  id: string;
+  timestamp: number;
+  mode: TradingMode;
+  previousStakeMode: StakeMode;
+  nextStakeMode: StakeMode;
+  previousManualStake: number | null;
+  nextManualStake: number | null;
+  effectiveStake: number;
+  currency: string;
+  symbol: string;
+  accountBalance: number;
+  note: string;
 }
 
 export interface RiskSnapshot {
@@ -272,6 +722,12 @@ export interface RiskSnapshot {
   consecutiveLosses: number;
   plannedStake: number;
   minSymbolStake: number | null;
+  maxSymbolStake?: number | null;
+  stakeMode?: StakeMode;
+  manualStake?: number | null;
+  stakeUpdatedAt?: number | null;
+  dailyRemainingBudget?: number;
+  weeklyRemainingBudget?: number;
   maxStakeBudgetRiskNote: string;
   activeBlocks: string[];
   lastUpdated: number;
@@ -313,6 +769,17 @@ export interface TradeRecord {
   };
   exitReasons: string[];
   notes: string[];
+  sellTransactionId?: string | null;
+  lifecycleState?: ContractLifecycleState;
+  settlementSource?: 'confirmed_sell' | 'deriv_settlement' | 'statement_reconciled' | 'poc_reconciled';
+  // APEX 2.0 Strategy Intelligence metadata (optional for backward compatibility)
+  strategyVersion?: string;
+  entryScore?: number | null;
+  entryDirection?: BarrierDirection;
+  entryAdaptiveRegime?: AdaptiveRegime;
+  entryMovementDirection?: BarrierMovementDirection;
+  entryComponents?: StrategyScoreComponents | null;
+  entryVolatility?: number | null;
 }
 
 export type LogCategory = 'system' | 'api' | 'risk' | 'strategy' | 'trade' | 'error';
@@ -376,6 +843,10 @@ export interface AccountModeSnapshot {
   risk: RiskSnapshot;
   recentTrades: TradeRecord[];
   stats: AccountStats;
+  activity?: ContractActivityItem[];
+  activitySummary?: ContractActivitySummary;
+  latency?: LatencyMetrics;
+  stakeAuditLog?: StakeAuditEntry[];
 }
 
 export interface EngineSnapshot {
@@ -429,6 +900,10 @@ export interface EngineSnapshot {
   risk: RiskSnapshot;
   recentTrades: TradeRecord[];
   stats: AccountStats;
+  latency?: LatencyMetrics;
+  barrierScalper?: BarrierScalperSnapshot;
+  strategyIntelligence?: StrategyIntelligenceSnapshot | null;
+  strategyVersions?: StrategyVersionRecord[];
 }
 
 export interface BacktestSummary {

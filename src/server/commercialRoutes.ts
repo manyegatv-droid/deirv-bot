@@ -1,5 +1,6 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
+import { DEFAULT_ENSEMBLE_WEIGHTS } from '../engine/config';
 import { LocalLearningEngine } from '../engine/learningEngine';
 import {
   buildReportsBundle,
@@ -543,9 +544,9 @@ export function createCommercialRouter(deps: {
       symbol: snap.symbol,
       ticks: orchestrator.marketData.getTicks(snap.symbol),
       trades: orchestrator.getSlotStore(mode).getTrades(500),
-      currentWeights: orchestrator.ensembleEngine.getWeights(),
+      currentWeights: DEFAULT_ENSEMBLE_WEIGHTS,
     });
-    res.json({ ok: true, mode, report });
+    res.json({ ok: true, mode, report, note: 'Read-only report; active execution uses the Accumulator barrier scalper.' });
   });
 
   router.post('/learning/apply-weights', (req, res) => {
@@ -563,22 +564,10 @@ export function createCommercialRouter(deps: {
       res.status(401).json({ ok: false, error: 'Operator sign-in required.' });
       return;
     }
-    const snap = orchestrator.getSnapshot();
-    const report = learning.generateReport({
-      symbol: snap.symbol,
-      ticks: orchestrator.marketData.getTicks(snap.symbol),
-      trades: orchestrator.getSlotStore(mode).getTrades(500),
-      currentWeights: orchestrator.ensembleEngine.getWeights(),
+    res.status(409).json({
+      ok: false,
+      message: 'The 12-strategy ensemble has been removed from active trading. APEX now executes using the Accumulator barrier scalper.',
     });
-    if (!report.weightRecommendation.eligible) {
-      res.status(409).json({ ok: false, message: report.weightRecommendation.reason });
-      return;
-    }
-    const updated = orchestrator.ensembleEngine.updateWeights(
-      report.weightRecommendation.recommendedWeights
-    );
-    orchestrator.logger.info('strategy', `Applied conservative adaptive ensemble weights (${mode.toUpperCase()})`, { updated });
-    res.json({ ok: true, mode, weights: updated, message: 'Adaptive weights applied within hard safety floors' });
   });
 
   router.get('/reports/summary', (req, res) => {

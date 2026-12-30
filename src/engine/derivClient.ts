@@ -32,17 +32,37 @@ export interface DerivAuthorizeData {
 
 export interface DerivProposalData {
   id: string;
-  ask_price: number;
-  spot: number;
-  payout?: number;
+  ask_price: number | string;
+  spot: number | string;
+  payout?: number | string | null;
+  date_start?: number;
+  date_expiry?: number;
+  spot_time?: number;
+  longcode?: string;
   contract_details?: {
+    barrier_spot_distance?: string | number;
     high_barrier?: string | number;
     low_barrier?: string | number;
     last_tick_epoch?: number;
-    maximum_stake?: number;
+    minimum_stake?: string | number;
+    maximum_stake?: string | number;
+    maximum_payout?: string | number;
     maximum_ticks?: number;
+    tick_size_barrier?: string | number;
     tick_size_barrier_percentage?: string | number;
     ticks_stayed_in?: number[];
+  };
+  validation_params?: {
+    max_payout?: string | number;
+    max_ticks?: number;
+    stake?: {
+      min?: string | number;
+      max?: string | number;
+    };
+    take_profit?: {
+      min?: string | number;
+      max?: string | number;
+    };
   };
   high_barrier?: string | number;
   low_barrier?: string | number;
@@ -61,22 +81,25 @@ export interface DerivBuyData {
 
 export interface DerivOpenContractData {
   contract_id: number | string;
+  underlying_symbol?: string;
   underlying?: string;
   symbol?: string;
-  growth_rate?: number;
+  growth_rate?: number | string;
   currency?: string;
-  buy_price?: number;
-  current_spot?: number | string;
-  high_barrier?: number | string;
-  low_barrier?: number | string;
-  bid_price?: number;
-  profit?: number;
-  profit_percentage?: number;
-  tick_count?: number;
-  tick_passed?: number;
-  maximum_ticks?: number;
-  is_valid_to_sell?: number;
-  is_sold?: number;
+  buy_price?: number | string;
+  current_spot?: number | string | null;
+  spot?: number | string | null;
+  high_barrier?: number | string | null;
+  low_barrier?: number | string | null;
+  bid_price?: number | string | null;
+  sell_price?: number | string | null;
+  profit?: number | string | null;
+  profit_percentage?: number | string | null;
+  tick_count?: number | string;
+  tick_passed?: number | string;
+  maximum_ticks?: number | string | null;
+  is_valid_to_sell?: number | boolean;
+  is_sold?: number | boolean;
   status?: 'open' | 'won' | 'lost' | 'sold';
   date_start?: number;
   entry_tick_time?: number;
@@ -87,6 +110,76 @@ export interface DerivSellData {
   sold_for: number;
   transaction_id: number | string;
   balance_after: number;
+}
+
+export interface DerivStatementTransaction {
+  contract_id?: number | string;
+  transaction_id?: number | string;
+  action_type?: string;
+  amount: number;
+  balance_after: number;
+  payout?: number;
+  purchase_time?: number;
+  transaction_time?: number;
+  longcode?: string;
+}
+
+export type DerivErrorKind = 'api_error' | 'invalid_response' | 'timeout';
+
+export interface DerivClientError extends Error {
+  derivCode?: string;
+  errorKind?: DerivErrorKind;
+}
+
+function createDerivError(
+  message: string,
+  errorKind: DerivErrorKind,
+  derivCode?: string
+): DerivClientError {
+  const err = new Error(message) as DerivClientError;
+  err.errorKind = errorKind;
+  if (derivCode) err.derivCode = derivCode;
+  return err;
+}
+
+function sanitizeProposalRequest(payload: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    contract_type: payload.contract_type,
+    currency: payload.currency,
+    basis: payload.basis,
+    amount: payload.amount,
+    growth_rate: payload.growth_rate,
+  };
+  if (payload.underlying_symbol !== undefined) out.underlying_symbol = payload.underlying_symbol;
+  if (payload.symbol !== undefined) out.symbol = payload.symbol;
+  if (payload.limit_order !== undefined) out.limit_order = payload.limit_order;
+  if (payload.duration !== undefined) out.duration = payload.duration;
+  if (payload.duration_unit !== undefined) out.duration_unit = payload.duration_unit;
+  if (payload.barrier !== undefined) out.barrier = payload.barrier;
+  return out;
+}
+
+function summarizeProposalResponse(proposal: DerivProposalData): Record<string, unknown> {
+  const d = proposal.contract_details;
+  const v = proposal.validation_params;
+  return {
+    id: proposal.id,
+    ask_price: proposal.ask_price,
+    payout: proposal.payout ?? null,
+    spot: proposal.spot,
+    date_start: proposal.date_start ?? null,
+    date_expiry: proposal.date_expiry ?? null,
+    high_barrier: d?.high_barrier ?? proposal.high_barrier ?? null,
+    low_barrier: d?.low_barrier ?? proposal.low_barrier ?? null,
+    barrier_spot_distance: d?.barrier_spot_distance ?? null,
+    tick_size_barrier_percentage: d?.tick_size_barrier_percentage ?? null,
+    maximum_payout: d?.maximum_payout ?? v?.max_payout ?? null,
+    minimum_stake: d?.minimum_stake ?? v?.stake?.min ?? null,
+    maximum_stake: d?.maximum_stake ?? v?.stake?.max ?? null,
+    maximum_ticks: d?.maximum_ticks ?? v?.max_ticks ?? null,
+    last_tick_epoch: d?.last_tick_epoch ?? null,
+    ticks_stayed_in_count: Array.isArray(d?.ticks_stayed_in) ? d!.ticks_stayed_in.length : null,
+  };
 }
 
 export interface DerivClientEvents {
@@ -141,6 +234,7 @@ export class DerivWsClient {
   private hasConnectedOnce = false;
   private lastMessageAt: number | null = null;
   private skipAutoReconnect = false;
+  private readonly lastProposalLogAt = new Map<string, number>();
 
   constructor(options: {
     label?: string;
@@ -431,10 +525,11 @@ export class DerivWsClient {
       clearTimeout(pending.timer);
       this.pending.delete(reqId);
       if (msg.error) {
-        const apiErr = new Error(
-          `Deriv API error [${msg.error.code}]: ${msg.error.message}`
-        ) as Error & { derivCode?: string };
-        apiErr.derivCode = msg.error.code;
+        const apiErr = createDerivError(
+          `Deriv API error [${msg.error.code}]: ${msg.error.message}`,
+          'api_error',
+          msg.error.code
+        );
         pending.reject(apiErr);
       } else {
         pending.resolve(msg);
@@ -452,7 +547,13 @@ export class DerivWsClient {
     return new Promise<DerivResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(reqId);
-        reject(new Error(`[${this.label}] Deriv API request timeout (req_id=${reqId})`));
+        reject(
+          createDerivError(
+            `[${this.label}] Deriv API request timeout (req_id=${reqId})`,
+            'timeout',
+            'Timeout'
+          )
+        );
       }, this.requestTimeoutMs);
 
       this.pending.set(reqId, {
@@ -587,8 +688,9 @@ export class DerivWsClient {
     currency: string;
     growthRate: GrowthRate;
     takeProfit?: number;
+    traceLabel?: string;
   }): Promise<DerivProposalData> {
-    const isOptionsApi = this.wsUrl.includes('/trading/v1/options/');
+    const isOptionsApi = /\/trading\/v1\/options\//i.test(this.wsUrl);
     const buildPayload = (useUnderlying: boolean): Record<string, unknown> => {
       const p: Record<string, unknown> = {
         proposal: 1,
@@ -605,22 +707,73 @@ export class DerivWsClient {
       return p;
     };
 
+    let requestPayload = buildPayload(isOptionsApi);
     let res: DerivResponse;
     try {
-      res = await this.send(buildPayload(isOptionsApi));
+      res = await this.send(requestPayload);
     } catch (err) {
       const msg = (err as Error).message || '';
       if (msg.includes('InputValidationFailed') && (msg.includes('underlying_symbol') || msg.includes('symbol'))) {
-        res = await this.send(buildPayload(!isOptionsApi));
+        requestPayload = buildPayload(!isOptionsApi);
+        res = await this.send(requestPayload);
       } else {
+        this.logger.warn('api', `[${this.label}] ACCU proposal API error for ${params.symbol} gr=${params.growthRate}`, {
+          errorKind: (err as DerivClientError).errorKind ?? 'api_error',
+          derivCode: (err as DerivClientError).derivCode ?? null,
+          request: sanitizeProposalRequest(requestPayload),
+          error: msg,
+        });
         throw err;
       }
     }
 
     const proposal = res.proposal as DerivProposalData | undefined;
-    if (!proposal || typeof proposal.id !== 'string' || !Number.isFinite(Number(proposal.ask_price))) {
-      throw new Error('Invalid ACCU proposal response from Deriv API');
+    if (!proposal || typeof proposal !== 'object') {
+      this.logger.error('api', `[${this.label}] ACCU proposal returned missing/invalid proposal object`, {
+        errorKind: 'invalid_response',
+        request: sanitizeProposalRequest(requestPayload),
+        responseKeys: Object.keys(res),
+      });
+      throw createDerivError(
+        'Invalid ACCU proposal response from Deriv API: missing proposal object',
+        'invalid_response'
+      );
     }
+
+    const askPriceNum = Number(proposal.ask_price);
+    const spotNum = Number(proposal.spot);
+    if (
+      typeof proposal.id !== 'string' ||
+      proposal.id.trim().length === 0 ||
+      !Number.isFinite(askPriceNum) ||
+      !Number.isFinite(spotNum)
+    ) {
+      this.logger.error('api', `[${this.label}] ACCU proposal missing required fields (id/ask_price/spot)`, {
+        errorKind: 'invalid_response',
+        request: sanitizeProposalRequest(requestPayload),
+        response: summarizeProposalResponse(proposal),
+      });
+      throw createDerivError(
+        'Invalid ACCU proposal response from Deriv API: missing or non-numeric id/ask_price/spot',
+        'invalid_response'
+      );
+    }
+
+    const logKey = `${params.symbol}:${params.growthRate}`;
+    const now = Date.now();
+    const lastLogged = this.lastProposalLogAt.get(logKey) ?? 0;
+    if (params.traceLabel === 'fresh_pre_buy' || params.traceLabel === 'preview' || now - lastLogged >= 15000) {
+      this.lastProposalLogAt.set(logKey, now);
+      this.logger.info(
+        'api',
+        `[${this.label}] ACCU proposal trace (${params.traceLabel ?? 'scan'}) ${params.symbol} gr=${params.growthRate}`,
+        {
+          request: sanitizeProposalRequest(requestPayload),
+          response: summarizeProposalResponse(proposal),
+        }
+      );
+    }
+
     return proposal;
   }
 
@@ -630,13 +783,15 @@ export class DerivWsClient {
       price: Number(maxPrice.toFixed(2)),
     });
     const buy = res.buy as DerivBuyData | undefined;
-    if (!buy || buy.contract_id === undefined) {
-      throw new Error('Invalid buy confirmation from Deriv API');
+    const buyPrice = Number(buy?.buy_price);
+    const balanceAfter = Number(buy?.balance_after);
+    if (!buy || buy.contract_id === undefined || !Number.isFinite(buyPrice) || !Number.isFinite(balanceAfter)) {
+      throw createDerivError('Invalid buy confirmation from Deriv API', 'invalid_response');
     }
     return {
       ...buy,
-      buy_price: Number(buy.buy_price),
-      balance_after: Number(buy.balance_after),
+      buy_price: buyPrice,
+      balance_after: balanceAfter,
     };
   }
 
@@ -649,7 +804,10 @@ export class DerivWsClient {
     });
     const poc = res.proposal_open_contract as DerivOpenContractData | undefined;
     if (!poc || poc.contract_id === undefined) {
-      throw new Error(`Invalid proposal_open_contract response for ${contractId}`);
+      throw createDerivError(
+        `Invalid proposal_open_contract response for ${contractId}`,
+        'invalid_response'
+      );
     }
     return poc;
   }
@@ -662,7 +820,10 @@ export class DerivWsClient {
     });
     const poc = res.proposal_open_contract as DerivOpenContractData | undefined;
     if (!poc || poc.contract_id === undefined) {
-      throw new Error(`Invalid contract snapshot for ${contractId}`);
+      throw createDerivError(
+        `Invalid contract snapshot for ${contractId}`,
+        'invalid_response'
+      );
     }
     return poc;
   }
@@ -674,13 +835,18 @@ export class DerivWsClient {
       price: Number(Math.max(0, minPrice).toFixed(2)),
     });
     const sell = res.sell as DerivSellData | undefined;
-    if (!sell || sell.sold_for === undefined) {
-      throw new Error(`Invalid sell confirmation for contract ${contractId}`);
+    const soldFor = Number(sell?.sold_for);
+    const balanceAfter = Number(sell?.balance_after);
+    if (!sell || sell.sold_for === undefined || !Number.isFinite(soldFor) || !Number.isFinite(balanceAfter)) {
+      throw createDerivError(
+        `Invalid sell confirmation for contract ${contractId}`,
+        'invalid_response'
+      );
     }
     return {
       ...sell,
-      sold_for: Number(sell.sold_for),
-      balance_after: Number(sell.balance_after),
+      sold_for: soldFor,
+      balance_after: balanceAfter,
     };
   }
 
@@ -698,10 +864,40 @@ export class DerivWsClient {
     const contracts = Array.isArray(portfolio?.contracts) ? portfolio!.contracts : [];
     return contracts.map((c) => ({
       contract_id: c.contract_id as string | number,
-      symbol: String(c.symbol ?? ''),
+      // Options API v1 returns `underlying_symbol`; legacy WS v3 returns `symbol`
+      symbol: String(c.underlying_symbol ?? c.symbol ?? ''),
       contract_type: String(c.contract_type ?? ''),
       buy_price: Number(c.buy_price ?? 0),
       currency: String(c.currency ?? 'USD'),
     }));
+  }
+
+  async getStatement(params: {
+    limit?: number;
+    contractId?: string | number;
+  } = {}): Promise<DerivStatementTransaction[]> {
+    const res = await this.send({
+      statement: 1,
+      description: 1,
+      limit: params.limit ?? 50,
+    });
+    const statement = res.statement as { transactions?: Array<Record<string, unknown>> } | undefined;
+    const txns = Array.isArray(statement?.transactions) ? statement!.transactions : [];
+    const mapped: DerivStatementTransaction[] = txns.map((t) => ({
+      contract_id: t.contract_id as string | number | undefined,
+      transaction_id: t.transaction_id as string | number | undefined,
+      action_type: t.action_type !== undefined ? String(t.action_type) : undefined,
+      amount: Number(t.amount ?? 0),
+      balance_after: Number(t.balance_after ?? 0),
+      payout: t.payout !== undefined && t.payout !== null ? Number(t.payout) : undefined,
+      purchase_time: t.purchase_time !== undefined ? Number(t.purchase_time) : undefined,
+      transaction_time: t.transaction_time !== undefined ? Number(t.transaction_time) : undefined,
+      longcode: t.longcode !== undefined ? String(t.longcode) : undefined,
+    }));
+    if (params.contractId !== undefined) {
+      const targetId = String(params.contractId);
+      return mapped.filter((t) => t.contract_id !== undefined && String(t.contract_id) === targetId);
+    }
+    return mapped;
   }
 }

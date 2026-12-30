@@ -24,6 +24,12 @@ const automationSchema = z.object({
   mode: z.enum(['demo', 'live']).optional(),
 });
 
+const stakeSettingsSchema = z.object({
+  mode: z.enum(['demo', 'live']),
+  stakeMode: z.enum(['auto_pct', 'manual']),
+  stake: z.number().finite().positive().nullable().optional(),
+});
+
 const emergencySchema = z.object({
   reason: z.string().min(3).max(200).optional(),
   mode: z.enum(['demo', 'live', 'all']).optional(),
@@ -204,6 +210,56 @@ export function createApiRouter(
 
   router.get('/state', (_req, res) => {
     res.json(orchestrator.getSnapshot());
+  });
+
+  router.get('/activity', (_req, res) => {
+    res.json(orchestrator.getActivityPayload());
+  });
+
+  router.get('/analytics', (req, res) => {
+    const mode: TradingMode = req.query.mode === 'live' ? 'live' : 'demo';
+    res.json({ ok: true, analytics: orchestrator.getAnalyticsBundle(mode) });
+  });
+
+  router.get('/intelligence', (req, res) => {
+    const mode: TradingMode = req.query.mode === 'live' ? 'live' : 'demo';
+    res.json({ ok: true, intelligence: orchestrator.getIntelligenceSnapshot(mode) });
+  });
+
+  router.get('/settings/stake', (req, res) => {
+    const mode: TradingMode = req.query.mode === 'live' ? 'live' : 'demo';
+    res.json({ ok: true, ...orchestrator.getStakeSettings(mode) });
+  });
+
+  router.post('/settings/stake', requireModeAccess, (req, res) => {
+    const parsed = stakeSettingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        error: 'Invalid stake request. Provide mode ("demo"|"live"), stakeMode ("manual"|"auto_pct"), and a positive numeric stake for manual mode.',
+        reasons: parsed.error.issues.map((i) => i.message),
+      });
+      return;
+    }
+    const { mode, stakeMode, stake } = parsed.data;
+    if (stakeMode === 'manual' && (typeof stake !== 'number' || !Number.isFinite(stake) || stake <= 0)) {
+      res.status(400).json({
+        ok: false,
+        error: 'A positive numeric stake amount is required when stakeMode is "manual".',
+      });
+      return;
+    }
+    const result = orchestrator.setStakeSettings({
+      mode,
+      stakeMode,
+      manualStake: stakeMode === 'manual' ? (stake as number) : null,
+    });
+    res.status(result.ok ? 200 : 422).json({
+      ...result,
+      ...orchestrator.getStakeSettings(mode),
+      ok: result.ok,
+      error: result.ok ? undefined : result.message,
+    });
   });
 
   router.get('/logs', (req, res) => {

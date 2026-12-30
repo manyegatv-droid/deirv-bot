@@ -1,5 +1,11 @@
 import path from 'node:path';
-import type { EnsembleWeights, GrowthRate, RiskConfig, TradingMode } from '../shared/types';
+import type {
+  BarrierScalperConfig,
+  EnsembleWeights,
+  GrowthRate,
+  RiskConfig,
+  TradingMode,
+} from '../shared/types';
 
 export const ALLOWED_GROWTH_RATES: readonly GrowthRate[] = [0.01, 0.02, 0.03, 0.04, 0.05] as const;
 
@@ -29,6 +35,17 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   minBarrierSafetyScore: 70,
 };
 
+export const DEFAULT_BARRIER_SCALPER_CONFIG: BarrierScalperConfig = {
+  growthRate: 0.01, // 1% default for widest ACCU barrier corridor
+  entryZonePct: 35, // Trigger within 35% of half-corridor inward from barrier
+  minBreachBufferPct: 12, // Never buy closer than 12% of half-corridor to either barrier
+  minScalpNetProfitPct: 0.01, // 1% minimum net profit for risk-adjusted scalp exit
+  exitBarrierProximityPct: 40, // Lock positive profit if spot nears within 40% of half-corridor
+  exitIntervalMs: 2000, // Evaluate live sell offer every 2 seconds
+  estimatedExitCost: 0, // Optional exit fee/spread deduction
+  referenceRefreshMs: 20000, // Refresh reference barrier every 20 seconds while flat
+};
+
 export type DerivAuthMode = 'auto' | 'otp_rest' | 'legacy_ws';
 
 export interface EngineEnvConfig {
@@ -47,6 +64,7 @@ export interface EngineEnvConfig {
   dataDir: string;
   risk: RiskConfig;
   weights: EnsembleWeights;
+  barrierScalper: BarrierScalperConfig;
 }
 
 /**
@@ -187,5 +205,59 @@ export function loadEngineConfig(): EngineEnvConfig {
       ),
     },
     weights: { ...DEFAULT_ENSEMBLE_WEIGHTS },
+    barrierScalper: {
+      growthRate: (() => {
+        const raw = Number(process.env.SCALPER_GROWTH_RATE);
+        return (ALLOWED_GROWTH_RATES as readonly number[]).includes(raw)
+          ? (raw as GrowthRate)
+          : DEFAULT_BARRIER_SCALPER_CONFIG.growthRate;
+      })(),
+      entryZonePct: parseNumber(
+        process.env.SCALPER_ENTRY_ZONE_PCT,
+        DEFAULT_BARRIER_SCALPER_CONFIG.entryZonePct,
+        15,
+        85
+      ),
+      minBreachBufferPct: parseNumber(
+        process.env.SCALPER_MIN_BREACH_BUFFER_PCT,
+        DEFAULT_BARRIER_SCALPER_CONFIG.minBreachBufferPct,
+        5,
+        40
+      ),
+      minScalpNetProfitPct: parseNumber(
+        process.env.SCALPER_MIN_PROFIT_PCT,
+        DEFAULT_BARRIER_SCALPER_CONFIG.minScalpNetProfitPct,
+        0.001,
+        0.5
+      ),
+      exitBarrierProximityPct: parseNumber(
+        process.env.SCALPER_EXIT_PROXIMITY_PCT,
+        DEFAULT_BARRIER_SCALPER_CONFIG.exitBarrierProximityPct,
+        15,
+        75
+      ),
+      exitIntervalMs: Math.floor(
+        parseNumber(
+          process.env.SCALPER_EXIT_INTERVAL_MS,
+          DEFAULT_BARRIER_SCALPER_CONFIG.exitIntervalMs,
+          500,
+          10000
+        )
+      ),
+      estimatedExitCost: parseNumber(
+        process.env.SCALPER_ESTIMATED_EXIT_COST,
+        DEFAULT_BARRIER_SCALPER_CONFIG.estimatedExitCost,
+        0,
+        10
+      ),
+      referenceRefreshMs: Math.floor(
+        parseNumber(
+          process.env.SCALPER_REF_REFRESH_MS,
+          DEFAULT_BARRIER_SCALPER_CONFIG.referenceRefreshMs,
+          5000,
+          60000
+        )
+      ),
+    },
   };
 }

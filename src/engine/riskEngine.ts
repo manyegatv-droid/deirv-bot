@@ -1,7 +1,11 @@
+import crypto from 'node:crypto';
 import type {
   DataQualityReport,
   RiskConfig,
   RiskSnapshot,
+  StakeAuditEntry,
+  StakeMode,
+  StakeSettings,
   TradingMode,
 } from '../shared/types';
 import type { EngineLogger } from './logger';
@@ -45,6 +49,9 @@ export class RiskEngine {
   private shutdownReason: string | null = null;
   private executionUncertain = false;
   private uncertaintyReason: string | null = null;
+  private stakeMode: StakeMode = 'auto_pct';
+  private manualStake: number | null = null;
+  private stakeUpdatedAt: number | null = null;
 
   constructor(options: {
     config: RiskConfig;
@@ -83,6 +90,15 @@ export class RiskEngine {
       this.shutdownReason = saved.shutdownReason;
       this.executionUncertain = Boolean(saved.executionUncertain);
       this.uncertaintyReason = saved.uncertaintyReason ?? null;
+    }
+
+    const savedStake = this.store?.getStakeSettings();
+    if (savedStake && savedStake.mode === this.tradingMode) {
+      this.stakeMode = savedStake.stakeMode === 'manual' && typeof savedStake.manualStake === 'number' && Number.isFinite(savedStake.manualStake) && savedStake.manualStake > 0
+        ? 'manual'
+        : 'auto_pct';
+      this.manualStake = this.stakeMode === 'manual' ? savedStake.manualStake : null;
+      this.stakeUpdatedAt = typeof savedStake.updatedAt === 'number' ? savedStake.updatedAt : null;
     }
   }
 
@@ -244,12 +260,181 @@ export class RiskEngine {
     this.persist();
   }
 
+  getStakeSettings(): StakeSettings {
+    return {
+      mode: this.tradingMode,
+      stakeMode: this.stakeMode,
+      manualStake: this.manualStake,
+      updatedAt: this.stakeUpdatedAt,
+    };
+  }
+
+  getRemainingDailyBudget(): number {
+    if (this.dailyStartingBalance <= 0) return 0;
+    const limit = this.dailyStartingBalance * this.config.dailyLossLimitPct;
+    return Math.max(0, Math.floor((limit + this.dailyPnl) * 100) / 100);
+  }
+
+  getRemainingWeeklyBudget(): number {
+    if (this.weeklyStartingBalance <= 0) return 0;
+    const limit = this.weeklyStartingBalance * this.config.weeklyLossLimitPct;
+    return Math.max(0, Math.floor((limit + this.weeklyPnl) * 100) / 100);
+  }
+
   /**
-   * Computes strictly conservative stake size (0.25% of balance by default).
+   * Validates a requested custom manual stake strictly without modifying, clamping, or rounding it.
+   */
+  validateManualStake(
+    stake: unknown,
+    limits: {
+      minSymbolStake: number | null;
+      maxSymbolStake: number | null;
+      now?: Date;
+    }
+  ): { valid: boolean; reasons: string[] } {
+    this.rollPeriodsIfNeeded(limits.now ?? new Date());
+    const reasons: string[] = [];
+
+    if (typeof stake !== 'number' || !Number.isFinite(stake)) {
+      return { valid: false, reasons: ['Stake must be a valid finite number.'] };
+    }
+    if (stake <= 0) {
+      return { valid: false, reasons: ['Stake must be greater than 0.'] };
+    }
+    if (Math.abs(stake * 100 - Math.round(stake * 100)) > 1e-6) {
+      reasons.push(`Stake (${stake}) must have at most 2 decimal places (requested value was not rounded).`);
+    }
+    if (limits.minSymbolStake !== null && stake < limits.minSymbolStake) {
+      reasons.push(
+        `Stake (${stake.toFixed(2)} ${this.currency}) is below Deriv minimum stake (${limits.minSymbolStake.toFixed(2)} ${this.currency}).`
+      );
+    }
+    if (limits.maxSymbolStake !== null && stake > limits.maxSymbolStake) {
+      reasons.push(
+        `Stake (${stake.toFixed(2)} ${this.currency}) exceeds Deriv maximum stake (${limits.maxSymbolStake.toFixed(2)} ${this.currency}).`
+      );
+    }
+    if (this.accountBalance <= 0) {
+      reasons.push(
+        `Cannot validate affordability: ${this.tradingMode.toUpperCase()} account balance is unavailable or zero (${this.accountBalance.toFixed(2)} ${this.currency}). Verify the ${this.tradingMode.toUpperCase()} account first.`
+      );
+    } else if (stake > this.accountBalance) {
+      reasons.push(
+        `Stake (${stake.toFixed(2)} ${this.currency}) exceeds available ${this.tradingMode.toUpperCase()} balance (${this.accountBalance.toFixed(2)} ${this.currency}).`
+      );
+    }
+
+    if (this.dailyStartingBalance > 0) {
+      const dailyRemaining = this.getRemainingDailyBudget();
+      if (stake > dailyRemaining) {
+        reasons.push(
+          `Stake (${stake.toFixed(2)} ${this.currency}) exceeds remaining daily loss budget (${dailyRemaining.toFixed(2)} ${this.currency}, ${(this.config.dailyLossLimitPct * 100).toFixed(2)}% daily cap).`
+        );
+      }
+    }
+
+    if (this.weeklyStartingBalance > 0) {
+      const weeklyRemaining = this.getRemainingWeeklyBudget();
+      if (stake > weeklyRemaining) {
+        reasons.push(
+          `Stake (${stake.toFixed(2)} ${this.currency}) exceeds remaining weekly loss budget (${weeklyRemaining.toFixed(2)} ${this.currency}, ${(this.config.weeklyLossLimitPct * 100).toFixed(2)}% weekly cap).`
+        );
+      }
+    }
+
+    return { valid: reasons.length === 0, reasons };
+  }
+
+  /**
+   * Saves manual stake or reverts to auto risk-% mode.
+   * Never silently alters the requested value. Applies only to NEW trades (never mutates open contracts).
+   */
+  setStakeSettings(params: {
+    stakeMode: StakeMode;
+    manualStake: number | null;
+    minSymbolStake: number | null;
+    maxSymbolStake: number | null;
+    symbol: string;
+    hasOpenContract?: boolean;
+    now?: Date;
+  }): { ok: boolean; settings: StakeSettings; reasons: string[]; auditEntry?: StakeAuditEntry } {
+    const now = params.now ?? new Date();
+    const prevMode = this.stakeMode;
+    const prevManual = this.manualStake;
+
+    if (params.stakeMode === 'manual') {
+      const check = this.validateManualStake(params.manualStake, {
+        minSymbolStake: params.minSymbolStake,
+        maxSymbolStake: params.maxSymbolStake,
+        now,
+      });
+      if (!check.valid) {
+        return {
+          ok: false,
+          settings: this.getStakeSettings(),
+          reasons: check.reasons,
+        };
+      }
+      this.stakeMode = 'manual';
+      this.manualStake = params.manualStake;
+    } else {
+      this.stakeMode = 'auto_pct';
+      this.manualStake = null;
+    }
+
+    this.stakeUpdatedAt = now.getTime();
+    const settings = this.getStakeSettings();
+    const effectiveStake = this.computePlannedStake();
+
+    const note = params.hasOpenContract
+      ? `Updated ${this.tradingMode.toUpperCase()} stake for NEW trades only (open contract unchanged).`
+      : `Updated ${this.tradingMode.toUpperCase()} stake for new trades.`;
+
+    const auditEntry: StakeAuditEntry = {
+      id: crypto.randomUUID(),
+      timestamp: this.stakeUpdatedAt,
+      mode: this.tradingMode,
+      previousStakeMode: prevMode,
+      nextStakeMode: this.stakeMode,
+      previousManualStake: prevManual,
+      nextManualStake: this.manualStake,
+      effectiveStake,
+      currency: this.currency,
+      symbol: params.symbol,
+      accountBalance: this.accountBalance,
+      note,
+    };
+
+    if (this.store) {
+      this.store.setStakeSettings(settings);
+      this.store.appendStakeAudit(auditEntry);
+    }
+
+    this.logger.info('risk', `[${this.tradingMode.toUpperCase()}] Stake setting updated (${prevMode}:${prevManual ?? 'auto'} -> ${this.stakeMode}:${this.manualStake ?? 'auto'}, effective=${effectiveStake.toFixed(2)} ${this.currency})`, {
+      mode: this.tradingMode,
+      symbol: params.symbol,
+      previousStakeMode: prevMode,
+      previousManualStake: prevManual,
+      nextStakeMode: this.stakeMode,
+      nextManualStake: this.manualStake,
+      effectiveStake,
+      currency: this.currency,
+      openContractUnchanged: Boolean(params.hasOpenContract),
+    });
+
+    return { ok: true, settings, reasons: [], auditEntry };
+  }
+
+  /**
+   * Computes stake for NEW trades:
+   * - Manual mode: returns the exact operator-validated stake verbatim (never silently altered).
+   * - Auto mode: computes strictly conservative stake size (0.25% of balance by default).
    * Never increases stake after a loss (zero martingale / recovery staking).
-   * Never exceeds available account balance.
    */
   computePlannedStake(): number {
+    if (this.stakeMode === 'manual' && this.manualStake !== null) {
+      return this.manualStake;
+    }
     if (this.accountBalance <= 0) return 0;
     const raw = this.accountBalance * this.config.stakeTargetPct;
     const floored = Math.floor(raw * 100) / 100;
@@ -259,6 +444,7 @@ export class RiskEngine {
   checkCanOpenTrade(params: {
     dataQuality: DataQualityReport;
     minSymbolStake: number | null;
+    maxSymbolStake?: number | null;
     accountAuthorized: boolean;
     accountIsVirtual: boolean;
     demoVerified?: boolean;
@@ -331,18 +517,35 @@ export class RiskEngine {
       );
     }
 
-    if (this.accountBalance <= 0 || plannedStake <= 0) {
-      reasons.push('Account balance insufficient to compute a valid risk-budgeted stake');
-    }
+    if (this.stakeMode === 'manual' && this.manualStake !== null) {
+      const manualCheck = this.validateManualStake(this.manualStake, {
+        minSymbolStake: params.minSymbolStake,
+        maxSymbolStake: params.maxSymbolStake ?? null,
+        now: params.now,
+      });
+      for (const r of manualCheck.reasons) {
+        reasons.push(r);
+      }
+    } else {
+      if (this.accountBalance <= 0 || plannedStake <= 0) {
+        reasons.push('Account balance insufficient to compute a valid risk-budgeted stake');
+      }
 
-    if (plannedStake > this.accountBalance) {
-      reasons.push('Computed stake exceeds available account balance');
-    }
+      if (plannedStake > this.accountBalance) {
+        reasons.push('Computed stake exceeds available account balance');
+      }
 
-    if (params.minSymbolStake !== null && plannedStake < params.minSymbolStake) {
-      reasons.push(
-        `Minimum symbol stake (${params.minSymbolStake} ${this.currency}) exceeds permitted risk budget (${plannedStake.toFixed(2)} ${this.currency} = ${(this.config.stakeTargetPct * 100).toFixed(2)}%)`
-      );
+      if (params.minSymbolStake !== null && plannedStake < params.minSymbolStake) {
+        reasons.push(
+          `Minimum symbol stake (${params.minSymbolStake} ${this.currency}) exceeds permitted risk budget (${plannedStake.toFixed(2)} ${this.currency} = ${(this.config.stakeTargetPct * 100).toFixed(2)}%)`
+        );
+      }
+
+      if (params.maxSymbolStake !== null && params.maxSymbolStake !== undefined && plannedStake > params.maxSymbolStake) {
+        reasons.push(
+          `Computed stake (${plannedStake.toFixed(2)} ${this.currency}) exceeds symbol maximum stake (${params.maxSymbolStake.toFixed(2)} ${this.currency})`
+        );
+      }
     }
 
     return {
@@ -352,7 +555,11 @@ export class RiskEngine {
     };
   }
 
-  getSnapshot(minSymbolStake: number | null = null, dataQuality?: DataQualityReport): RiskSnapshot {
+  getSnapshot(
+    minSymbolStake: number | null = null,
+    dataQuality?: DataQualityReport,
+    maxSymbolStake: number | null = null
+  ): RiskSnapshot {
     const activeBlocks: string[] = [];
     if (this.emergencyShutdown) {
       activeBlocks.push(this.shutdownReason || 'Emergency shutdown active');
@@ -385,8 +592,31 @@ export class RiskEngine {
       activeBlocks.push('Weekly loss limit reached');
     }
     const plannedStake = this.computePlannedStake();
-    if (minSymbolStake !== null && plannedStake < minSymbolStake) {
-      activeBlocks.push(`Min stake (${minSymbolStake}) exceeds ${(this.config.stakeTargetPct * 100).toFixed(2)}% budget (${plannedStake.toFixed(2)})`);
+    const dailyRemainingBudget = this.getRemainingDailyBudget();
+    const weeklyRemainingBudget = this.getRemainingWeeklyBudget();
+    if (this.stakeMode === 'manual' && this.manualStake !== null) {
+      if (minSymbolStake !== null && this.manualStake < minSymbolStake) {
+        activeBlocks.push(`Manual stake (${this.manualStake.toFixed(2)}) below symbol min (${minSymbolStake.toFixed(2)})`);
+      }
+      if (maxSymbolStake !== null && this.manualStake > maxSymbolStake) {
+        activeBlocks.push(`Manual stake (${this.manualStake.toFixed(2)}) above symbol max (${maxSymbolStake.toFixed(2)})`);
+      }
+      if (this.accountBalance > 0 && this.manualStake > this.accountBalance) {
+        activeBlocks.push(`Manual stake (${this.manualStake.toFixed(2)}) exceeds balance (${this.accountBalance.toFixed(2)})`);
+      }
+      if (this.dailyStartingBalance > 0 && this.manualStake > dailyRemainingBudget) {
+        activeBlocks.push(`Manual stake (${this.manualStake.toFixed(2)}) exceeds daily remaining budget (${dailyRemainingBudget.toFixed(2)})`);
+      }
+      if (this.weeklyStartingBalance > 0 && this.manualStake > weeklyRemainingBudget) {
+        activeBlocks.push(`Manual stake (${this.manualStake.toFixed(2)}) exceeds weekly remaining budget (${weeklyRemainingBudget.toFixed(2)})`);
+      }
+    } else {
+      if (minSymbolStake !== null && plannedStake < minSymbolStake) {
+        activeBlocks.push(`Min stake (${minSymbolStake}) exceeds ${(this.config.stakeTargetPct * 100).toFixed(2)}% budget (${plannedStake.toFixed(2)})`);
+      }
+      if (maxSymbolStake !== null && plannedStake > maxSymbolStake) {
+        activeBlocks.push(`Planned stake (${plannedStake.toFixed(2)}) exceeds symbol max (${maxSymbolStake.toFixed(2)})`);
+      }
     }
     if (dataQuality && !dataQuality.isHealthy) {
       activeBlocks.push('Unreliable market data feed');
@@ -415,6 +645,12 @@ export class RiskEngine {
       consecutiveLosses: this.consecutiveLosses,
       plannedStake,
       minSymbolStake,
+      maxSymbolStake,
+      stakeMode: this.stakeMode,
+      manualStake: this.manualStake,
+      stakeUpdatedAt: this.stakeUpdatedAt,
+      dailyRemainingBudget,
+      weeklyRemainingBudget,
       maxStakeBudgetRiskNote:
         'An Accumulator contract can lose the ENTIRE stake if a barrier is breached and early selling is unavailable or too late. Planned stake % is a position-sizing target, NOT a guaranteed maximum loss.',
       activeBlocks,
